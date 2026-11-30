@@ -88,11 +88,12 @@ jobs:
           cache: true
           cache-dependency-path: go.mod
 
-      - name: 安装 Vulkan 构建依赖
+      - name: 安装运行/构建依赖
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cmake make g++ python3 libvulkan-dev glslc spirv-tools
+            cmake make g++ python3 libvulkan-dev glslc spirv-tools \
+            ffmpeg
 
       - name: 缓存 whisper.cpp 构建产物
         uses: actions/cache@v6
