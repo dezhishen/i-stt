@@ -119,7 +119,7 @@ jobs:
           grep -qE "要求 GPU|加载模型失败" /tmp/smoke.log
 
       - name: 上传二进制
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: stt-linux-amd64
           path: bin/stt
