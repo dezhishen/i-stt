@@ -88,7 +88,7 @@ jobs:
             cmake make g++ python3 libvulkan-dev glslc spirv-tools
 
       - name: 缓存 whisper.cpp 构建产物
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: third_party/whisper.cpp
           key: whisper-${{ env.WHISPER_VERSION }}-vulkan-${{ hashFiles('scripts/build-whisper.sh') }}
