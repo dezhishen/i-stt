@@ -17,8 +17,10 @@ internal/asr/whispercpp      whisper.cpp cgo 绑定（Vulkan 后端）
 internal/api                 HTTP 契约（§4）
 internal/instance            单实例文件锁（STT_LOCK）
 sdk/go/stt                   Go SDK，零第三方依赖（§9.1）
-skill/SKILL.md               Hermes skill（§11）
+sdk/go/cmd/sttctl            CLI（基于 SDK 构建；版本检查 + 自升级）
+skill/SKILL.md               Hermes skill（§11，全部通过 sttctl 操作）
 scripts/                     whisper.cpp / silk 解码器编译、模型下载
+.github/workflows             CI（lint/test/whisper.cpp cgo/silk）、Docker(GHCR)、Release
 ```
 
 ## 与 DESIGN.md 的差异（必读）
@@ -97,21 +99,46 @@ docker run -d --name stt -e STT_DEVICE=CPU -v "$PWD/models:/models" \
   -v "$PWD/dict:/dict" -p 127.0.0.1:8788:8788 stt:latest
 ```
 
-## 冒烟测试
+## 冒烟测试 / 日常操作（用 `sttctl`）
+
+`sttctl` 是**从 SDK 构建**的 CLI（`sdk/go/cmd/sttctl`），SKILL 与脚本都用它，不要直接 curl。
 
 ```bash
-curl -s localhost:8788/health
-# {"ok":true,"device":"GPU","model":"/models/ggml-small.bin"}
+make cli && sudo make install-cli     # 或 go install .../sdk/go/cmd/sttctl@latest
+# 或直接下载 release 里的 sttctl-<os>-<arch>
 
-curl -s localhost:8788/transcribe -H 'Content-Type: application/json' \
-  -d '{"path":"/data/test.wav","groups":["home"]}'
-# {"text":"关闭主卧的空调","raw":"关闭主握的空调。","device":"GPU","groups":["home"],"dur":1.7}
+sttctl health
+# ok=true device=GPU version=v1.0.0
+# model=/models/ggml-small.bin
 
-curl -s -X PUT localhost:8788/dict/home -H 'Content-Type: application/json' \
-  -d '{"vocab":["主卧","除湿"],"replace":[{"from":"主握","to":"主卧"}]}'
+sttctl transcribe /data/test.wav --group home
+# 关闭主卧的空调
 
-curl -s 'localhost:8788/dict?groups=home'
+sttctl transcribe /data/test.wav --json     # 完整字段：text/raw/device/groups/dur
+
+sttctl dict put home --vocab 主卧,除湿 --replace 主握=主卧
+sttctl dict get home
+sttctl dict
 ```
+
+版本与升级：
+
+```bash
+sttctl version              # CLI 版本 + 服务端版本（服务端不可达 → 退出码 1）
+sttctl version --check      # 检查 CLI 新版本（退出码 10 = 有新版本）
+sttctl upgrade --check      # 同上，只检查
+sttctl upgrade              # 下载 release 并原地替换（校验 sha256）
+```
+
+`sttctl upgrade` 从 GitHub Release 取 `sttctl-<os>-<arch>` + `checksums.txt`；
+发版只需打 tag（同一个 tag 同时代表服务镜像与 CLI 版本）：
+
+```bash
+git tag v1.0.0 && git push origin v1.0.0   # 触发 Release 工作流
+```
+
+服务端版本通过 `GET /health` 的 `version` 字段暴露（在 `DESIGN.md` §4.2 基础上做的
+向后兼容扩展），`sttctl version` 直接把两边版本并排打出来。
 
 ## 环境变量
 

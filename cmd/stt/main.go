@@ -112,6 +112,7 @@ func run() error {
 		ASR:        backend,
 		Decoder:    decoder,
 		BasePrompt: cfg.Prompt,
+		Version:    version,
 		Log:        log,
 	}).Handler()
 

@@ -1,0 +1,69 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  cli:
+    name: Build & publish sttctl
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up Go (latest stable)
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          check-latest: true
+          cache: true
+          cache-dependency-path: |
+            go.mod
+            sdk/go/go.mod
+
+      # CLI 是纯 Go，直接交叉编译所有平台，产物名与 sttctl upgrade 的约定一致：
+      #   sttctl-<os>-<arch>[.exe] + checksums.txt
+      - name: 交叉编译
+        working-directory: sdk/go
+        run: |
+          set -eu
+          ver="${GITHUB_REF_NAME}"
+          commit="$(echo "${GITHUB_SHA}" | cut -c1-7)"
+          built="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          mkdir -p ../../dist
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64; do
+            goos="${target%/*}"
+            goarch="${target#*/}"
+            out="../../dist/sttctl-${goos}-${goarch}"
+            if [ "$goos" = "windows" ]; then
+              out="${out}.exe"
+            fi
+            echo "==> ${out}"
+            CGO_ENABLED=0 GOOS="${goos}" GOARCH="${goarch}" go build -trimpath \
+              -ldflags "-s -w -X main.version=${ver} -X main.commit=${commit} -X main.date=${built}" \
+              -o "${out}" ./cmd/sttctl
+          done
+          cd ../../dist
+          sha256sum sttctl-* > checksums.txt
+          cat checksums.txt
+
+      - name: 发布 release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/* --clobber
+          else
+            gh release create "${TAG}" dist/* --generate-notes --title "${TAG}"
+          fi

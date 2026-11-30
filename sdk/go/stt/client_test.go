@@ -84,7 +84,7 @@ func TestHealthAndDict(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case r.URL.Path == "/health":
-			w.Write([]byte(`{"ok":true,"device":"GPU","model":"/models/ggml-small.bin"}`))
+			w.Write([]byte(`{"ok":true,"device":"GPU","model":"/models/ggml-small.bin","version":"v1.2.3"}`))
 		case r.URL.Path == "/dict" && r.URL.Query().Get("groups") == "home,work":
 			w.Write([]byte(`{"groups":["home","work"],"replace":[{"from":"主握","to":"主卧"}],"vocab":["主卧"],"prompt_chars":69}`))
 		case r.URL.Path == "/dict":
@@ -108,6 +108,9 @@ func TestHealthAndDict(t *testing.T) {
 	h, err := c.Health(ctx)
 	if err != nil || !h.OK || h.Device != "GPU" {
 		t.Fatalf("health = %+v, err = %v", h, err)
+	}
+	if h.Version != "v1.2.3" {
+		t.Fatalf("服务端版本未解析: %+v", h)
 	}
 
 	sum, err := c.GetDict(ctx, nil)

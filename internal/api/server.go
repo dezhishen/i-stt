@@ -34,6 +34,7 @@ type Options struct {
 	ASR        asr.Backend
 	Decoder    Decoder
 	BasePrompt string
+	Version    string
 	Log        *slog.Logger
 }
 
@@ -43,6 +44,7 @@ type Server struct {
 	asr        asr.Backend
 	decoder    Decoder
 	basePrompt string
+	version    string
 	log        *slog.Logger
 	mux        *http.ServeMux
 }
@@ -58,6 +60,7 @@ func New(opts Options) *Server {
 		asr:        opts.ASR,
 		decoder:    opts.Decoder,
 		basePrompt: opts.BasePrompt,
+		version:    opts.Version,
 		log:        log.With("component", "http"),
 		mux:        http.NewServeMux(),
 	}
@@ -75,14 +78,20 @@ func (s *Server) Handler() http.Handler { return s.recoverer(s.accessLog(s.mux))
 // ---------------------------------------------------------------- /health
 
 type healthResponse struct {
-	OK     bool   `json:"ok"`
-	Device string `json:"device"`
-	Model  string `json:"model"`
+	OK      bool   `json:"ok"`
+	Device  string `json:"device"`
+	Model   string `json:"model"`
+	Version string `json:"version,omitempty"`
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	info := s.asr.Info()
-	writeJSON(w, http.StatusOK, healthResponse{OK: true, Device: info.Device, Model: info.Model})
+	writeJSON(w, http.StatusOK, healthResponse{
+		OK:      true,
+		Device:  info.Device,
+		Model:   info.Model,
+		Version: s.version,
+	})
 }
 
 // ------------------------------------------------------------ /transcribe

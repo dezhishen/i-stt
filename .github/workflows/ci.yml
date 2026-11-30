@@ -63,6 +63,13 @@ jobs:
           go vet ./...
           go test -race -count=1 ./...
 
+      - name: 构建 sttctl（纯 Go，多平台可交叉编译）
+        working-directory: sdk/go
+        run: |
+          CGO_ENABLED=0 go build -trimpath -o /tmp/sttctl ./cmd/sttctl
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -o /tmp/sttctl.exe ./cmd/sttctl
+          /tmp/sttctl version --offline
+
   cgo-build:
     name: Build with whisper.cpp (Vulkan)
     runs-on: ubuntu-latest

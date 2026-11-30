@@ -74,9 +74,10 @@ type TranscribeResponse struct {
 
 // Health 是 GET /health 的响应。
 type Health struct {
-	OK     bool   `json:"ok"`
-	Device string `json:"device"`
-	Model  string `json:"model"`
+	OK      bool   `json:"ok"`
+	Device  string `json:"device"`
+	Model   string `json:"model"`
+	Version string `json:"version,omitempty"`
 }
 
 // DictPair 是一条确定性替换规则。

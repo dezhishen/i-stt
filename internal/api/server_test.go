@@ -87,7 +87,7 @@ func newHarness(t *testing.T) *harness {
 	engine := dict.New(path, nil)
 
 	return &harness{
-		srv:   New(Options{Dict: engine, ASR: fk, Decoder: dec, BasePrompt: "基础提示词。", Log: nil}),
+		srv:   New(Options{Dict: engine, ASR: fk, Decoder: dec, BasePrompt: "基础提示词。", Version: "v9.9.9", Log: nil}),
 		asr:   fk,
 		dict:  engine,
 		audio: dec,
@@ -127,6 +127,9 @@ func TestHealth(t *testing.T) {
 	got := decodeBody[healthResponse](t, w)
 	if !got.OK || got.Device != "GPU" || got.Model == "" {
 		t.Fatalf("意外响应: %+v", got)
+	}
+	if got.Version != "v9.9.9" {
+		t.Fatalf("version = %q，期望回显构建版本", got.Version)
 	}
 }
 

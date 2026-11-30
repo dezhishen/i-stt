@@ -1,0 +1,412 @@
+// Command sttctl 是 i-stt 服务的命令行客户端。
+//
+// 它只依赖 SDK（github.com/dezhishen/i-stt/sdk/go/stt），不调用 curl 等外部工具，
+// 这样 Hermes skill 与运维脚本可以用一个稳定的接口操作服务：
+//
+//	sttctl health
+//	sttctl transcribe /data/a.silk --group home
+//	sttctl dict put home --vocab 主卧,除湿 --replace 主握=主卧
+//	sttctl version            # CLI + 服务端版本
+//	sttctl upgrade --check    # 检查 CLI 新版本
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/dezhishen/i-stt/sdk/go/stt"
+)
+
+// exitUpdate 是 --check 发现新版本时的退出码（便于脚本判断）。
+const exitUpdate = 10
+
+func main() {
+	code, err := run(os.Args[1:])
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "sttctl: %v\n", err)
+		if code == 0 {
+			code = 1
+		}
+	}
+	os.Exit(code)
+}
+
+func run(args []string) (int, error) {
+	if len(args) == 0 {
+		usage(os.Stderr)
+		return 2, nil
+	}
+	switch args[0] {
+	case "health":
+		return cmdHealth(args[1:])
+	case "transcribe", "tr":
+		return cmdTranscribe(args[1:])
+	case "dict":
+		return cmdDict(args[1:])
+	case "version", "ver":
+		return cmdVersion(args[1:])
+	case "upgrade":
+		return cmdUpgrade(args[1:])
+	case "help", "-h", "--help":
+		usage(os.Stdout)
+		return 0, nil
+	default:
+		usage(os.Stderr)
+		return 2, fmt.Errorf("未知命令 %q", args[0])
+	}
+}
+
+func usage(w *os.File) {
+	fmt.Fprint(w, `sttctl —— 本地语音转写服务的命令行客户端
+
+用法：
+  sttctl [全局选项] <命令> [参数]
+
+命令：
+  health                       探活，打印设备 / 模型 / 服务端版本
+  transcribe <path>            转写容器内可见的绝对路径音频
+        --group home,work        启用的词典分组（可重复，逗号分隔）
+        --lang zh                语言码，默认由服务端决定（zh）
+        --raw                    打印模型原始输出（未应用词典）
+  dict                         查看所有分组摘要
+  dict get <g1,g2>             查看指定分组生效内容
+  dict put <group>             整体替换分组（幂等）
+        --vocab 主卧,除湿          热词
+        --replace 主握=主卧        确定性替换（可重复）
+        --file group.json        直接给整个分组 JSON
+  dict del <group>             删除分组（幂等）
+  version                      打印 CLI 版本 + 服务端版本
+        --offline                只打印 CLI 版本，不连服务
+        --check                  同时检查 GitHub 上是否有新版本
+  upgrade                      升级 sttctl 到最新 release
+        --check                  只检查不安装
+        --to v1.2.3              安装指定版本
+        --force                  无法比较当前版本时强制安装
+  help                         显示本帮助
+
+通用选项（所有命令可用）：
+  --server URL                 服务地址，默认 $STT_SERVER 或 http://127.0.0.1:8788
+  --timeout 60s                单次请求超时
+  --json                       以 JSON 输出，便于脚本解析
+
+退出码：
+  0  成功
+  1  执行失败（服务不可用 / 服务端报错）
+  2  用法错误
+  10 --check 发现新版本
+
+示例：
+  sttctl health
+  sttctl transcribe /data/voice.silk --group home
+  sttctl dict put work --vocab 周报,需求评审
+  sttctl version --check
+  sttctl upgrade
+`)
+}
+
+// ---------------------------------------------------------------- 通用选项
+
+type commonFlags struct {
+	server  string
+	timeout time.Duration
+	jsonOut bool
+}
+
+func (c *commonFlags) register(fs *flag.FlagSet) {
+	fs.StringVar(&c.server, "server", envOr("STT_SERVER", "http://127.0.0.1:8788"), "服务地址")
+	fs.DurationVar(&c.timeout, "timeout", 60*time.Second, "单次请求超时")
+	fs.BoolVar(&c.jsonOut, "json", false, "以 JSON 输出")
+}
+
+func (c *commonFlags) newClient() *stt.Client {
+	return stt.New(c.server, stt.WithTimeout(c.timeout))
+}
+
+// parseArgs 允许选项出现在位置参数前后（flag 包默认遇到首个位置参数就停）。
+func parseArgs(fs *flag.FlagSet, args []string) ([]string, error) {
+	var positional []string
+	for {
+		if err := fs.Parse(args); err != nil {
+			return nil, err
+		}
+		if fs.NArg() == 0 {
+			return positional, nil
+		}
+		positional = append(positional, fs.Arg(0))
+		args = fs.Args()[1:]
+	}
+}
+
+// stringList 支持 --group a,b 与 --group a --group b 两种写法。
+type stringList []string
+
+func (s *stringList) String() string { return strings.Join(*s, ",") }
+
+func (s *stringList) Set(v string) error {
+	for _, part := range strings.Split(v, ",") {
+		if p := strings.TrimSpace(part); p != "" {
+			*s = append(*s, p)
+		}
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------- health
+
+func cmdHealth(args []string) (int, error) {
+	fs := flag.NewFlagSet("health", flag.ContinueOnError)
+	var c commonFlags
+	c.register(fs)
+	if _, err := parseArgs(fs, args); err != nil {
+		return 2, err
+	}
+
+	h, err := c.newClient().Health(context.Background())
+	if err != nil {
+		return 1, err
+	}
+	if c.jsonOut {
+		return 0, printJSON(h)
+	}
+	fmt.Printf("ok=%v device=%s version=%s\n", h.OK, h.Device, orDash(h.Version))
+	fmt.Printf("model=%s\n", h.Model)
+	return 0, nil
+}
+
+// ---------------------------------------------------------------- transcribe
+
+func cmdTranscribe(args []string) (int, error) {
+	fs := flag.NewFlagSet("transcribe", flag.ContinueOnError)
+	var c commonFlags
+	c.register(fs)
+	var groups stringList
+	var lang string
+	var raw bool
+	fs.Var(&groups, "group", "词典分组（逗号分隔，可重复）")
+	fs.StringVar(&lang, "lang", "", "语言码，默认 zh")
+	fs.BoolVar(&raw, "raw", false, "打印模型原始输出")
+
+	positional, err := parseArgs(fs, args)
+	if err != nil {
+		return 2, err
+	}
+	if len(positional) != 1 {
+		return 2, errors.New("用法: sttctl transcribe <path> [--group home] [--lang zh]")
+	}
+
+	res, err := c.newClient().Transcribe(context.Background(), stt.TranscribeRequest{
+		Path:     positional[0],
+		Language: lang,
+		Groups:   groups,
+	})
+	if err != nil {
+		return 1, err
+	}
+	if c.jsonOut {
+		return 0, printJSON(res)
+	}
+	if raw {
+		fmt.Println(res.Raw)
+	} else {
+		fmt.Println(res.Text)
+	}
+	return 0, nil
+}
+
+// ---------------------------------------------------------------- dict
+
+func cmdDict(args []string) (int, error) {
+	if len(args) > 0 {
+		switch args[0] {
+		case "get":
+			return dictGet(args[1:])
+		case "put":
+			return dictPut(args[1:])
+		case "del", "delete", "rm":
+			return dictDel(args[1:])
+		case "help", "-h", "--help":
+			fmt.Println("用法: sttctl dict [get <groups> | put <group> | del <group>]")
+			return 0, nil
+		}
+	}
+	return dictSummary(args)
+}
+
+func dictSummary(args []string) (int, error) {
+	fs := flag.NewFlagSet("dict", flag.ContinueOnError)
+	var c commonFlags
+	c.register(fs)
+	groups, err := parseArgs(fs, args)
+	if err != nil {
+		return 2, err
+	}
+	if len(groups) > 0 {
+		return dictView(c, strings.Join(groups, ","))
+	}
+
+	v, err := c.newClient().GetDict(context.Background(), nil)
+	if err != nil {
+		return 1, err
+	}
+	if c.jsonOut {
+		return 0, printJSON(v)
+	}
+	if len(v.Available) == 0 {
+		fmt.Println("（没有任何分组）")
+		return 0, nil
+	}
+	names := make([]string, 0, len(v.Available))
+	for n := range v.Available {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	for _, n := range names {
+		s := v.Available[n]
+		fmt.Printf("%-16s vocab=%d replace=%d\n", n, s.Vocab, s.Replace)
+	}
+	if v.Hint != "" {
+		fmt.Println()
+		fmt.Println(v.Hint)
+	}
+	return 0, nil
+}
+
+func dictGet(args []string) (int, error) {
+	fs := flag.NewFlagSet("dict get", flag.ContinueOnError)
+	var c commonFlags
+	c.register(fs)
+	positional, err := parseArgs(fs, args)
+	if err != nil {
+		return 2, err
+	}
+	if len(positional) == 0 {
+		return 2, errors.New("用法: sttctl dict get <group[,group...]>")
+	}
+	return dictView(c, strings.Join(positional, ","))
+}
+
+func dictView(c commonFlags, groupsCSV string) (int, error) {
+	v, err := c.newClient().GetDict(context.Background(), splitCSV(groupsCSV))
+	if err != nil {
+		return 1, err
+	}
+	if c.jsonOut {
+		return 0, printJSON(v)
+	}
+	fmt.Printf("groups=%v prompt_chars=%d\n", v.Groups, v.PromptChars)
+	fmt.Printf("vocab: %s\n", strings.Join(v.Vocab, "、"))
+	for _, p := range v.Replace {
+		fmt.Printf("replace: %s -> %s\n", p.From, p.To)
+	}
+	return 0, nil
+}
+
+func dictPut(args []string) (int, error) {
+	fs := flag.NewFlagSet("dict put", flag.ContinueOnError)
+	var c commonFlags
+	c.register(fs)
+	var vocab stringList
+	var replace stringList
+	var file string
+	fs.Var(&vocab, "vocab", "热词（逗号分隔，可重复）")
+	fs.Var(&replace, "replace", "替换规则 from=to（可重复）")
+	fs.StringVar(&file, "file", "", "分组 JSON 文件")
+
+	positional, err := parseArgs(fs, args)
+	if err != nil {
+		return 2, err
+	}
+	if len(positional) != 1 {
+		return 2, errors.New("用法: sttctl dict put <group> [--vocab a,b] [--replace from=to] [--file f.json]")
+	}
+	group := positional[0]
+
+	var body stt.DictGroup
+	if file != "" {
+		data, err := os.ReadFile(file)
+		if err != nil {
+			return 1, err
+		}
+		if err := json.Unmarshal(data, &body); err != nil {
+			return 1, fmt.Errorf("解析 %s 失败: %w", file, err)
+		}
+	}
+	body.Vocab = append(body.Vocab, vocab...)
+	for _, kv := range replace {
+		from, to, ok := strings.Cut(kv, "=")
+		if !ok || strings.TrimSpace(from) == "" {
+			return 2, fmt.Errorf("--replace 需要 from=to 形式，收到 %q", kv)
+		}
+		body.Replace = append(body.Replace, stt.DictPair{From: strings.TrimSpace(from), To: strings.TrimSpace(to)})
+	}
+
+	if err := c.newClient().PutDictGroup(context.Background(), group, body); err != nil {
+		return 1, err
+	}
+	if c.jsonOut {
+		return 0, printJSON(map[string]any{"ok": true, "group": group, "vocab": len(body.Vocab), "replace": len(body.Replace)})
+	}
+	fmt.Printf("ok group=%s vocab=%d replace=%d\n", group, len(body.Vocab), len(body.Replace))
+	return 0, nil
+}
+
+func dictDel(args []string) (int, error) {
+	fs := flag.NewFlagSet("dict del", flag.ContinueOnError)
+	var c commonFlags
+	c.register(fs)
+	positional, err := parseArgs(fs, args)
+	if err != nil {
+		return 2, err
+	}
+	if len(positional) != 1 {
+		return 2, errors.New("用法: sttctl dict del <group>")
+	}
+	if err := c.newClient().DeleteDictGroup(context.Background(), positional[0]); err != nil {
+		return 1, err
+	}
+	if c.jsonOut {
+		return 0, printJSON(map[string]any{"ok": true, "group": positional[0]})
+	}
+	fmt.Printf("已删除 group=%s\n", positional[0])
+	return 0, nil
+}
+
+// ---------------------------------------------------------------- 工具
+
+func printJSON(v any) error {
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	return enc.Encode(v)
+}
+
+func envOr(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return def
+}
+
+func orDash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
+}
+
+func splitCSV(s string) []string {
+	var out []string
+	for _, p := range strings.Split(s, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
+}
