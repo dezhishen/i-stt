@@ -54,7 +54,7 @@ jobs:
             org.opencontainers.image.description=本地语音转写服务（whisper.cpp + Vulkan）
 
       - name: Build（PR 只构建不推送）
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           push: ${{ github.event_name != 'pull_request' }}
