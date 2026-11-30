@@ -4,7 +4,6 @@
 /third_party/
 /bin/
 /models/
-/cache/
 /dict/
 
 *.silk

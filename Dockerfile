@@ -60,12 +60,11 @@ ENV STT_MODELS_DIR=/models \
     STT_PORT=8788 \
     STT_BIND=0.0.0.0 \
     STT_DICT=/dict/stt-dict.json \
-    STT_OV_CACHE=/cache \
     STT_LOCK=/tmp/stt-gpu-server.lock \
     STT_SILK_DECODER=/usr/local/bin/silk_v3_decoder
 
-# 模型与词典不烤进镜像（DESIGN.md §8.1）
-VOLUME ["/models", "/cache", "/dict"]
+# 模型与词典不烤进镜像（DESIGN.md §7）
+VOLUME ["/models", "/dict"]
 
 EXPOSE 8788
 

@@ -1,8 +1,10 @@
 # STT 语音转写服务 — 设计文档
 
-> 版本：v1.0（基于 2026-11-30 实测数据）
-> 目标读者：实现该服务的工程师 / AI
-> 状态：接口契约已在参考实现中验证通过，性能基线已实测
+> 版本：v2.0（2026-11-30）
+> 目标读者：实现 / 维护该服务的工程师、AI 助手
+> 状态：**已实现并通过 CI**。技术栈为 Go + whisper.cpp(Vulkan)；gofmt/vet、单元测试、
+> whisper.cpp cgo 构建、silk 解码器构建、镜像构建均在 GitHub Actions 通过。
+> 推理耗时需在目标机按 §12 的 A1 复测，本文不写未实测的数字。
 
 ---
 
@@ -14,7 +16,7 @@ Hermes（个人 AI 助手）通过微信/QQ/Telegram 接收语音消息。语音
 
 - 微信语音是 `.silk` 格式，通用 ASR 服务不认
 - 云端 ASR 有隐私和费用问题
-- 机器是 Intel N100（4 核 2 线程可用，24EU 核显），跑 Whisper `small` 在 CPU 上要 15 秒（1.7 秒音频），不可接受
+- 机器是 Intel N100（4 核 2 线程可用，24EU 核显），Whisper `small` 纯 CPU 推理慢到不可用
 
 **目标**：一个可独立部署的本地 STT 服务，跑在 Intel iGPU 上，接收任意音频（含 silk），返回文本。
 
@@ -31,40 +33,44 @@ Hermes（个人 AI 助手）通过微信/QQ/Telegram 接收语音消息。语音
 | 编号 | 需求 | 说明 |
 |---|---|---|
 | R1 | 支持 silk / wav / mp3 等格式 | 微信、QQ、Telegram 语音都要能处理 |
-| R2 | 用 Intel iGPU 推理 | 必须走 OpenCL / Vulkan，不能只跑 CPU |
+| R2 | 用 Intel iGPU 推理 | 必须走 Vulkan，不能只跑 CPU |
 | R3 | **不做 CPU 静默回退** | 基础设施要么正常要么显式失败；偷偷降级会掩盖故障 |
-| R4 | 所有可变项走环境变量 | 模型、设备、端口、缓存、词典路径 |
+| R4 | 所有可变项走环境变量 | 模型、设备、端口、词典路径、外部工具 |
 | R5 | 模型只存一份 | 多个容器/实例共享同一个卷，不重复下载 |
 | R6 | 词典/热词由**外部**维护 | 提供服务端接口写入，不重启生效 |
 | R7 | 词典要有 **group** 概念 | 按请求指定分组（如 `home`、`work`），不是全局合并 |
 | R8 | 单一镜像，不区分 tag | 设备通过 `STT_DEVICE` 环境变量切换，不搞 `:gpu` / `:cpu` 两个 tag |
 | R9 | 提供 SDK 与 Hermes Skill | SDK 供程序调用，Skill 供 AI 助手理解用法 |
+| R10 | 提供 CLI，可查/升级版本 | 从 SDK 构建；同时显示 CLI 与服务端版本，并能自升级（§9.2） |
 
 ---
 
 ## 3. 架构
 
 ```
-┌──────────────┐   POST /transcribe    ┌─────────────────────────┐
-│ Hermes       │ ──── JSON ──────────► │  stt 容器               │
-│ (调用方)     │ ◄─── {text} ───────── │  ├ HTTP API (Go/Python) │
-└──────────────┘                       │  ├ 词典引擎 (热加载)    │
-                                       │  ├ silk 解码 + ffmpeg   │
-┌──────────────┐   PUT /dict/{group}   │  └ Whisper 推理后端     │
-│ 外部程序     │ ────────────────────► │      (OpenVINO/iGPU)    │
-│ (词典维护)   │                       └─────────────────────────┘
-└──────────────┘                                  │
-                                                  ▼
-                                        /dev/dri/renderD128
+┌──────────────┐  sttctl (CLI)   ┌──────────────────────────┐
+│ Hermes / 脚本 │ ──────────────► │  stt 容器（单一镜像）     │
+│ (调用方)      │ ◄────────────── │  ├ HTTP API (Go)          │
+└──────────────┘   JSON / {text}  │  ├ 词典引擎（热加载）     │
+                                  │  ├ silk 解码 + ffmpeg     │
+                                  │  └ whisper.cpp (Vulkan)   │
+                                  └──────────────────────────┘
+                                               │
+                                               ▼
+                                     /dev/dri/renderD128
 ```
 
-三个挂载点：
+`sttctl` 只是 SDK 的薄封装：调用方、外部词典维护程序、CLI 全部走同一套 HTTP 契约，
+不引入第二种协议。
+
+两个挂载点：
 
 | 容器路径 | 内容 | 是否必需 |
 |---|---|---|
-| `/models` | OV 模型目录（多模型共存） | 必需 |
-| `/cache` | OpenVINO kernel 编译缓存 | 必需（否则每次重启重编译） |
-| `/dict` | 词典 JSON | 必需（外部维护） |
+| `/models` | `ggml-*.bin` 模型（可多模型共存） | 必需 |
+| `/dict` | 词典 JSON（外部维护） | 必需 |
+
+Vulkan 不需要 kernel 编译缓存，因此不设 `/cache` 卷。
 
 ---
 
@@ -76,14 +82,23 @@ Hermes（个人 AI 助手）通过微信/QQ/Telegram 接收语音消息。语音
 - 端口：默认 `8788`
 - 错误响应统一为 `{"error": "<Type>: <message>"}`，HTTP 4xx/5xx
 - 无鉴权（内网部署）；如需鉴权由前置代理处理
+- 请求体上限 1MB，超出直接 400
 
 ### 4.2 `GET /health`
 
 ```json
-{"ok": true, "device": "GPU", "model": "/models/whisper-small-fp16-ov"}
+{
+  "ok": true,
+  "device": "GPU",
+  "model": "/models/ggml-small.bin",
+  "version": "v1.0.0"
+}
 ```
 
-用途：容器健康检查、客户端探活。必须反映 **模型已加载完成**，不是进程起来了就算。
+用途：容器健康检查、客户端探活、版本核对。必须反映 **模型已加载完成**，不是进程起来了就算；
+`ok: true` 只在推理后端初始化成功后才可能返回。
+
+`version` 是服务端构建版本（`-X main.version=` 注入），供 `sttctl version` 比对（§9.2）。
 
 ### 4.3 `POST /transcribe`
 
@@ -100,7 +115,7 @@ Hermes（个人 AI 助手）通过微信/QQ/Telegram 接收语音消息。语音
 | 字段 | 类型 | 必需 | 说明 |
 |---|---|---|---|
 | `path` | string | 是 | **容器内可见的绝对路径**。相对路径必须被拒绝（400） |
-| `language` | string | 否 | ISO-639-1，默认 `zh` |
+| `language` | string | 否 | ISO-639-1，默认 `zh`；`auto` 或空交给模型检测 |
 | `groups` | string[] | 否 | 启用的词典分组；**空/缺省 = 不启用任何词典** |
 
 响应：
@@ -108,7 +123,7 @@ Hermes（个人 AI 助手）通过微信/QQ/Telegram 接收语音消息。语音
 ```json
 {
   "text": "关闭主卧的空调",
-  "raw": "关闭主握的空调",
+  "raw": "关闭主握的空调。",
   "device": "GPU",
   "groups": ["home"],
   "dur": 1.7
@@ -117,19 +132,19 @@ Hermes（个人 AI 助手）通过微信/QQ/Telegram 接收语音消息。语音
 
 | 字段 | 说明 |
 |---|---|
-| `text` | 应用词典替换后的最终文本 |
+| `text` | 应用词典替换后的最终文本（已去尾部标点） |
 | `raw` | 模型原始输出（便于调试词典规则） |
-| `device` | 实际推理设备 |
+| `device` | 实际推理设备（回显 `STT_DEVICE`） |
 | `groups` | 实际生效的分组（无效分组名会被忽略） |
-| `dur` | 音频时长（秒） |
+| `dur` | 音频时长（秒，两位小数） |
 
 错误：
 
 | 场景 | 状态码 | body |
 |---|---|---|
-| 路径不存在 / 非绝对路径 | 400 | `{"error": "input not found: ..."}` |
-| 音频解码失败 | 500 | `{"error": "..."}` |
-| 模型推理失败 | 500 | `{"error": "..."}` |
+| 路径不存在 / 非绝对路径 / 超过 `STT_MAX_DURATION` | 400 | `{"error": "input not found: ..."}` 或 `audio too long: ...` |
+| 音频解码失败 | 500 | `{"error": "Decode: ..."}` |
+| 模型推理失败 | 500 | `{"error": "Transcribe: ..."}` |
 
 ### 4.4 `GET /dict`
 
@@ -153,6 +168,9 @@ Hermes（个人 AI 助手）通过微信/QQ/Telegram 接收语音消息。语音
 }
 ```
 
+`?groups=a,b` 与 `?groups=a&groups=b` 等价；`prompt_chars` 是实际送入模型的
+`initial_prompt` 长度（rune）。
+
 ### 4.5 `PUT /dict/{group}`
 
 整体替换一个分组（幂等）。外部程序用它维护热词。
@@ -169,8 +187,10 @@ Hermes（个人 AI 助手）通过微信/QQ/Telegram 接收语音消息。语音
 响应：`{"ok": true, "group": "home", "groups": ["home", "work"]}`
 
 约束：
-- `{group}` 只允许 `[A-Za-z0-9_-]`，防止路径穿越
-- 写入必须原子（临时文件 + rename）
+- `{group}` 只允许 `[A-Za-z0-9_-]`，长度 1..64，防止路径穿越
+- `vocab` ≤ 200 词，单词 ≤ 64 字；`replace` ≤ 500 条
+- 未知字段会被拒绝（`DisallowUnknownFields`），避免拼错的键被静默忽略
+- 写入必须原子（临时文件 + fsync + rename）
 - 写入后立即生效，无需重启
 
 ### 4.6 `DELETE /dict/{group}`
@@ -213,9 +233,10 @@ Hermes（个人 AI 助手）通过微信/QQ/Telegram 接收语音消息。语音
 
 ### 5.3 热加载
 
-- 服务在每次请求前 `stat` 词典文件 mtime
-- mtime 变化 → 重新读取，无需重启
+- 每次请求前比较词典文件的 `mtime + size`
+- 变化 → 重新读取，无需重启
 - 解析失败 → 沿用上一版并记录日志（不能让词典语法错误导致服务不可用）
+- 文件被删除 → 词典清空并记录日志
 
 ### 5.4 应用顺序
 
@@ -234,7 +255,9 @@ Hermes（个人 AI 助手）通过微信/QQ/Telegram 接收语音消息。语音
 
 ### 5.5 边界
 
-- Whisper 的 `initial_prompt` 约 224 token 上限，`vocab` 建议 ≤80 词，超出的部分模型会截断（实现侧应主动截断并记录日志）
+- Whisper 的 `initial_prompt` 约 224 token 上限；实现按 200 rune 预算主动截断
+  （中文大致 1 token/字），超出的词丢弃并在服务日志里 `dropped=N`
+- `vocab` 建议 ≤80 词
 - 替换不做同音模糊匹配——那是模型的事，词典只处理"已经观察到的固定错字"
 
 ---
@@ -244,17 +267,23 @@ Hermes（个人 AI 助手）通过微信/QQ/Telegram 接收语音消息。语音
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `STT_MODELS_DIR` | `/models` | 模型根目录 |
-| `STT_MODEL` | `whisper-small-fp16-ov` | 模型目录名 |
+| `STT_MODEL` | `ggml-small.bin` | 模型文件名（也接受目录，取其中唯一的 `.bin/.gguf`） |
 | `STT_MODEL_DIR` | — | 直接指定模型绝对路径（优先于上面两项） |
-| `STT_DEVICE` | `GPU` | 推理设备：`GPU` / `CPU` / `GPU.0` |
+| `STT_DEVICE` | `GPU` | 推理设备：`GPU` / `CPU` / `GPU.N` |
+| `STT_THREADS` | `min(4, NumCPU)` | whisper 线程数 |
 | `STT_PORT` | `8788` | 监听端口 |
 | `STT_BIND` | `127.0.0.1` | 监听地址（容器内用 `0.0.0.0`） |
-| `STT_OV_CACHE` | `$STT_MODELS_DIR/ov-cache` | kernel 缓存目录 |
 | `STT_DICT` | `$STT_MODELS_DIR/stt-dict.json` | 词典文件路径 |
 | `STT_PROMPT` | 内置中文提示词 | 基础领域提示词 |
 | `STT_LOCK` | `/tmp/stt-gpu-server.lock` | 单实例文件锁 |
+| `STT_FFMPEG` | `ffmpeg` | ffmpeg 可执行文件 |
+| `STT_SILK_DECODER` | `silk_v3_decoder` | silk 解码器；缺失时 silk 请求显式 500 |
+| `STT_SILK_RATE` | `24000` | silk 解码器输出的原始采样率 |
+| `STT_MAX_DURATION` | `300` | 单次音频秒数上限，超出返回 400 |
+| `STT_LOG` | `info` | `debug` / `info` / `warn` / `error` |
 
-**设备切换原则**：不区分镜像 tag。同一个镜像，`-e STT_DEVICE=CPU` 即可在无核显机器上跑。启动时不做设备探测/降级——指定 GPU 但拿不到设备，就启动失败并打印明确错误。
+**设备切换原则**：不区分镜像 tag。同一个镜像，`-e STT_DEVICE=CPU` 即可在无核显机器上跑。
+启动时先枚举 ggml 设备：指定 `GPU` 却只有 CPU 设备 → 启动失败并打印可用设备列表，绝不降级（R3）。
 
 ---
 
@@ -264,43 +293,54 @@ Hermes（个人 AI 助手）通过微信/QQ/Telegram 接收语音消息。语音
 
 ```
 /models/
-  whisper-small-fp16-ov/      当前推荐
-  whisper-base-fp16-ov/
-  whisper-small-int8-ov/
-  ov-cache/                   kernel 缓存（与模型分开放）
-  stt-dict.json               词典
+  ggml-small.bin             当前推荐（whisper.cpp 格式）
+  ggml-base.bin
+  ggml-small-q5_1.bin        量化版，省内存
+  stt-dict.json              词典
 ```
+
+模型必须是 whisper.cpp 能加载的 `ggml-*.bin` / `*.gguf`。
 
 ### 7.2 不重复下载
 
 - 所有容器共用同一个 `/models` 卷
-- 下载脚本必须幂等：目标文件存在且大小正确 → 跳过
-- 校验用文件大小 + 关键文件 MD5（`openvino_decoder_model.bin`），不要只看目录存在
+- 下载脚本幂等：目标存在且（给了 sha256 时）校验通过 → 跳过
+- 没给校验值时至少检查文件头 magic（`ggml` / `ggmf` / `ggjt` / `GGUF`），不能只看"文件存在"
+- 先下到 `.part`，校验通过后再 rename，避免半截文件被当成已完成
 
 ### 7.3 模型来源（重要约束）
 
-**HuggingFace 在国内不可靠**：实测 `hf-mirror.com` 会把请求 302 回 `huggingface.co`，CDN 连接被重置（`SSL: UNEXPECTED_EOF_WHILE_READING`）。
+实测结论：
 
-可用的下载路径：
+| 来源 | 结论 |
+|---|---|
+| HuggingFace 直连 / `hf-mirror` | `hf-mirror` 会把请求 302 回 `huggingface.co`，CDN 连接被重置（`SSL: UNEXPECTED_EOF_WHILE_READING`），不能作为唯一来源 |
+| ModelScope | API 可用（`https://modelscope.cn/api/v1/models/{repo}/repo?Revision=master&FilePath={file}`），但**没有** whisper.cpp 需要的 `ggml-*.bin`（实测多个候选仓库 404） |
 
-| 来源 | 实测速度 | 说明 |
-|---|---|---|
-| ModelScope `OpenVINO/whisper-*-ov` | 31 MB/s | **推荐**，接口：`https://modelscope.cn/api/v1/models/{repo}/repo?Revision=master&FilePath={file}` |
-| HuggingFace 直连 | 不稳定 | 时通时断，不能作为唯一来源 |
+因此 `scripts/fetch-model.sh` 不内置"猜测"的候选源：必须用 `--url` 指定可用直链，
+或手动把模型放进 `$STT_MODELS_DIR`。脚本仍负责幂等、magic 校验与原子落盘。
 
-注意：ModelScope 上**没有** whisper.cpp 的 `ggml-*.bin` 模型（实测 404），这直接影响 Go 化选型（见 §10）。
+> 这是本项目唯一无法在代码侧消除的外部依赖风险。
 
 ---
 
 ## 8. 部署
 
-### 8.1 Dockerfile 要求
+### 8.1 镜像结构（四阶段）
 
-- 基础镜像：**`debian:trixie-slim`**（glibc ≥ 2.38，Intel compute-runtime 硬依赖；bookworm 装不上）
-- 必须安装：`python3`/`go`（按实现）、`ffmpeg`、`ocl-icd-libopencl1`
-- Intel OpenCL runtime（7 个 deb，见附录 A）
-- 模型和缓存**不烤进镜像**，走挂载
-- 体积目标：≤ 1GB
+基础镜像统一 **`debian:trixie-slim`**，保证 C++ 工具链与运行时 glibc 一致。
+
+| 阶段 | 作用 | 关键依赖 |
+|---|---|---|
+| `whisper-build` | 编译 whisper.cpp 静态库（Vulkan 后端）+ 打 ggml-vulkan 补丁（§10.3） | `build-essential`、`cmake`、`libvulkan-dev`、`glslc`、`spirv-tools`、`python3` |
+| `go-build` | cgo 链接出 `/out/stt` | `golang`、`build-essential`、`libvulkan-dev` |
+| `silk-build` | 编译 silk v3 解码器 | `build-essential`、`git` |
+| `runtime` | 最终镜像 | `ffmpeg`、`libvulkan1`、`mesa-vulkan-drivers`、`libstdc++6`、`curl` |
+
+> **必须装 `build-essential` 而不是单独的 `gcc`/`g++`**：Debian 的 gcc 只是"推荐"
+> `libc6-dev`，配合 `--no-install-recommends` 会导致 `stdint.h: No such file`（附录 B）。
+
+模型与词典**不烤进镜像**，走挂载。体积目标 ≤ 1GB。
 
 ### 8.2 GPU 透传
 
@@ -308,36 +348,37 @@ Hermes（个人 AI 助手）通过微信/QQ/Telegram 接收语音消息。语音
 docker run -d --name stt --restart=always \
   --device /dev/dri \
   --group-add "$(stat -c '%g' /dev/dri/render* | head -n1)" \
-  -v ./models:/models -v ./cache:/cache -v ./dict:/dict \
+  -v ./models:/models -v ./dict:/dict \
   -p 127.0.0.1:8788:8788 stt:latest
 ```
 
-- 容器内以 root 运行即可（不是 s6 降权环境，不需要改 `/etc/group`）
+- 容器内以 root 运行即可
 - 无核显机器：去掉 `--device` / `--group-add`，加 `-e STT_DEVICE=CPU`
+- 镜像自带 `mesa-vulkan-drivers`，容器内始终有可用 ICD；要用宿主 GPU 仍需透传 `/dev/dri`
 
 ### 8.3 健康检查
 
 ```dockerfile
-HEALTHCHECK --interval=30s --timeout=3s --start-period=90s \
+HEALTHCHECK --interval=30s --timeout=3s --start-period=90s --retries=3 \
   CMD curl -sf http://127.0.0.1:8788/health || exit 1
 ```
 
-`start-period` 要 ≥ 首次编译 kernel 的时间（实测 6.5s，留足余量）。
+`start-period` 留给模型加载与首次 Vulkan 管线创建。
 
-### 8.4 资源
+### 8.4 资源（待目标机实测）
 
-| 指标 | 实测值 |
+| 指标 | 说明 |
 |---|---|
-| 常驻 RSS | 305 MB（fp16 small） |
-| 磁盘 | 模型 471MB + 缓存 549MB |
-| 推理时 CPU | 单核为主（GPU 承担计算） |
-| 内存限制建议 | `-m 1G` |
+| 常驻 RSS | 目标 ≤ 400 MB（`ggml-small` + Vulkan 运行时） |
+| 磁盘 | 模型约 466 MB（small），镜像 ≤ 1 GB |
+| 推理耗时 | 见 A1；用服务日志里的 `took=` 统计 |
+| 内存限制建议 | `-m 1G` 起步 |
 
 ---
 
-## 9. SDK 设计
+## 9. SDK 与 CLI
 
-### 9.1 Go SDK（首选）
+### 9.1 Go SDK
 
 ```go
 package stt
@@ -358,6 +399,13 @@ type TranscribeResponse struct {
     Dur    float64  `json:"dur"`
 }
 
+type Health struct {
+    OK      bool   `json:"ok"`
+    Device  string `json:"device"`
+    Model   string `json:"model"`
+    Version string `json:"version,omitempty"`
+}
+
 func (c *Client) Transcribe(ctx context.Context, req TranscribeRequest) (*TranscribeResponse, error)
 func (c *Client) Health(ctx context.Context) (*Health, error)
 func (c *Client) GetDict(ctx context.Context, groups []string) (*DictView, error)
@@ -368,47 +416,90 @@ func (c *Client) DeleteDictGroup(ctx context.Context, name string) error
 要求：
 - 零第三方依赖（`net/http` + `encoding/json`）
 - context 超时（默认 60s，可配）
-- 错误类型化：`ErrNotFound`、`ErrServiceUnavailable`、`ErrTranscribe`
+- 错误类型化：`ErrNotFound`、`ErrBadRequest`、`ErrServiceUnavailable`、`ErrTranscribe`，
+  可用 `errors.Is` 判断；服务不可用时**显式失败**，绝不静默重试到别处
 
-### 9.2 其他语言
+### 9.2 CLI：`sttctl`
+
+CLI 从 SDK 构建（`sdk/go/cmd/sttctl`），不引入第二套协议；skill 与运维脚本一律用它，不直接 `curl`。
+
+| 命令 | 作用 |
+|---|---|
+| `sttctl health` | 打印 `ok/device/version/model` |
+| `sttctl transcribe <path> [--group a,b] [--lang zh] [--raw]` | 转写；默认只输出文本 |
+| `sttctl dict` / `dict get <g>` / `dict put <g> --vocab … --replace from=to` / `dict del <g>` | 词典维护 |
+| `sttctl version [--offline] [--check]` | CLI 版本 + **服务端版本** |
+| `sttctl upgrade [--check] [--to vX.Y.Z] [--force]` | CLI 自升级 |
+
+通用选项：`--server`（默认 `$STT_SERVER`）、`--timeout`、`--json`。
+
+退出码：`0` 成功、`1` 执行失败（含服务不可达）、`2` 用法错误、`10` `--check` 发现新版本。
+
+**版本与升级机制**：
+
+1. 版本号通过 `-X main.version/commit/date` 注入；`go install` 场景回退到 `debug.ReadBuildInfo`
+2. 服务端版本从 `GET /health` 的 `version` 字段读取（§4.2），`sttctl version` 并排显示
+3. `upgrade` 从 GitHub Release 取 `sttctl-<os>-<arch>[.exe]` 与 `checksums.txt`，校验 sha256
+   后写入同目录临时文件再 `rename` 原子替换（Windows 先改名让位）；拒绝升级 `go run` 的临时二进制
+4. 当前版本无法比较时要求 `--force`
+5. 发版：打 `v*` tag → `.github/workflows/release.yml` 交叉编译
+   linux/darwin/windows × amd64/arm64 并上传 checksums；同一 tag 也是服务镜像的版本
+
+### 9.3 其他语言
 
 接口本身语言无关。若需要多语言，从 §4 生成 OpenAPI 3.1 spec 再生成 client；不建议手写多份。
 
 ---
 
-## 10. 技术选型：Python+OpenVINO vs Go
+## 10. 技术选型记录
 
-### 10.1 参考实现（已验证）：Python + OpenVINO GenAI
+### 10.1 结论
 
-- 优点：OpenVINO 对 Intel GPU 有官方深度优化；已实测可用
-- 缺点：镜像 ~800MB；依赖 venv/pip；Go SDK 与服务不同栈
-- 实测性能（1.70s 中文音频）：
+**服务层全部用 Go，推理由 whisper.cpp 通过 cgo 承担，GPU 走 Vulkan。**
 
-| 配置 | 热推理 | 端到端 | RSS |
-|---|---|---|---|
-| faster-whisper small · CPU（旧） | 15.08s | 15s | — |
-| OpenVINO int8 small · GPU | 2.33s | 3.2–4.3s | 359–425 MB |
-| **OpenVINO fp16 small · GPU** | **1.93s** | **2.22–2.34s** | **305 MB** |
+理由：
 
-冷启动：首次编译 6.51s，缓存命中 3.54s。
+- 单镜像、单语言：HTTP / 词典 / 音频 / 锁 / CLI / SDK 同一套工具链，CI 成本最低
+- ggml 作为 whisper.cpp 的运行时已包含 CPU + Vulkan 后端，`STT_DEVICE` 只需切换设备枚举结果，
+  不需要两套镜像（R8）
+- 服务层只依赖 `ggml_backend_dev_*` 与 `whisper_*` 两组 C API，封装面积可控
 
-### 10.2 Go 化候选
+### 10.2 备选方案与取舍
 
-| 方案 | Go 支持 | GPU 路径 | 风险 |
-|---|---|---|---|
-| `whisper.cpp` + 官方 `bindings/go` | ✅ 官方 | Vulkan（跨厂商）/ OpenVINO（**仅 encoder**）/ CUDA | ① 模型是 `ggml-*.bin`，**ModelScope 没有**，HF CDN 实测被阻断 → 分发困难 ② Vulkan 在 N100 上性能未知 ③ OpenVINO 后端不加速 decoder，而 decoder 是耗时大头 |
-| `sherpa-onnx` | ✅ 官方 Go API | onnxruntime provider | 模型需转 ONNX；Intel GPU 需 OpenVINO EP，Go 侧配置复杂 |
-| 纯 Go + cgo 包 OpenVINO C API | ⚠️ 自己封 | 完整 | 需要自己实现 mel 特征、tokenizer、detokenize、解码循环——工作量等同重写整个 ASR pipeline，**不推荐** |
+| 方案 | GPU 路径 | 为什么没有选 |
+|---|---|---|
+| `whisper.cpp`（本方案） | Vulkan | 唯一代价是模型必须是 `ggml-*.bin`，分发受限（§7.3） |
+| `sherpa-onnx` | onnxruntime provider | 模型需转 ONNX；Intel GPU 要配 OpenVINO EP，Go 侧配置面更大 |
+| 纯 Go + cgo 包 OpenVINO C API | OpenCL | 需自己实现 mel 特征、tokenizer、detokenize、解码循环，工作量等同重写 ASR pipeline |
+| whisper.cpp 的 OpenVINO 后端 | OpenCL | **只加速 encoder**，decoder 仍走 CPU，而 decoder 是耗时大头 |
 
-### 10.3 决策建议
+### 10.3 已知上游缺陷与处理
 
-**先做可行性验证，再决定是否 Go 化**：
+`ggml_vk_instance_init()` 把 `vk::createInstance()` 放在 try/catch 之外。在没有可用 Vulkan ICD
+的机器上（只装了 `libvulkan.so.1`），`vk::IncompatibleDriverError` 会穿出 C ABI 边界触发
+`std::terminate` → **SIGABRT**。且 `whisper_init` 无条件调用 `ggml_backend_dev_count()`，
+所以 `STT_DEVICE=CPU` 也照样崩。上游 master 至今未修。
 
-1. 在 N100 上编译 whisper.cpp（Vulkan），用 `ggml-small.bin` 跑 `whisper-bench`，对比 CPU / Vulkan
-2. 判定标准：Vulkan 推理 ≤ 1.93s → Go 化值得；> 3s → 保持 Python+OpenVINO
-3. 若 Go 化，服务层（HTTP + silk 解码调 ffmpeg + 词典）用 Go 写，推理调 whisper.cpp binding
+处理：构建期打补丁 `scripts/patch-vulkan-no-driver.py`——把该调用包进 try/catch，失败时打印
+一行原因并让 Vulkan 设备数归 0。之后：
 
-若 Go 化受阻（模型分发或性能不达标），**保持 Python+OpenVINO 服务，SDK 用 Go 写 HTTP client**——对调用方完全透明。
+- `STT_DEVICE=GPU` → 我们的设备校验报"要求 GPU 但可用设备只有 […]"，退出码 1
+- `STT_DEVICE=CPU` → 正常按 CPU 运行
+
+补丁幂等；锚点找不到会显式失败（可用 `STT_SKIP_VK_PATCH=1` 跳过）。CI 冒烟测试专门覆盖
+"无 GPU 机器上 GPU/CPU 两种启动都必须干净退出、不得被信号杀死"。
+
+### 10.4 性能验证方法
+
+本文不写未实测的耗时数字。A1 的判定方式：
+
+```bash
+sttctl transcribe /data/1.7s-zh.wav --json   # 看 dur
+grep '转写完成' <容器日志>                    # 看 took=
+```
+
+目标是 1.7s 中文音频端到端 ≤ 3s。若 Vulkan 在 N100 上不达标，回退路径是 `STT_DEVICE=CPU`
+或换更小/量化的 `ggml-*` 模型，而不是换技术栈。
 
 ---
 
@@ -419,14 +510,16 @@ Skill 名称：`local-voice-transcription`
 内容要点：
 
 1. **何时用**：语音消息转不出、转写不准、转写太慢
-2. **服务契约**：§4 的 API 摘要（不超过 20 行，细节指向本设计文档）
-3. **排错顺序**：
-   - `GET /health` 不通 → 容器没起/端口不对
-   - `device: CPU` 但期望 GPU → `/dev/dri` 未透传或 `STT_DEVICE` 配错
-   - 转写慢 → 检查是否走了 CPU（`device` 字段）、缓存目录是否挂载
-   - 错字 → 加词典组，不要改模型
-4. **词典维护**：`PUT /dict/{group}` 示例 + 按请求指定 groups
-5. **不要做的事**：不要在客户端加 CPU 静默回退
+2. **一律用 `sttctl`**：文档里不出现 curl/手写 JSON；CLI 已封装契约、错误分类与退出码
+3. **先决条件**：安装方式（release 二进制 / `go install`）、`--server` 与 `STT_SERVER`
+4. **版本与升级**：`sttctl version`（CLI + 服务端）、`version --check`、`upgrade`
+5. **排错顺序**：
+   - `sttctl health` 失败 → 容器没起 / 端口 / `STT_BIND`
+   - `device=CPU` 但期望 GPU → `/dev/dri` 未透传或 `STT_DEVICE` 配错
+   - 两边版本不一致 → 先 `sttctl upgrade`
+   - 转写慢 → `--json` 看 `device`；silk 请求还依赖服务端 `silk_v3_decoder`
+   - 错字 → `sttctl dict put`，不要换模型
+6. **不要做的事**：不要客户端降级、不要全局合并词典、不要两套镜像、不要绕过 CLI
 
 ---
 
@@ -434,73 +527,99 @@ Skill 名称：`local-voice-transcription`
 
 | 编号 | 标准 | 验证方式 |
 |---|---|---|
-| A1 | 1.7s 中文语音端到端 ≤ 3s | 发语音，看服务日志 `took=` |
-| A2 | `GET /health` 返回 `device: GPU` | curl |
-| A3 | silk 文件可直接提交 | 发微信语音 |
-| A4 | 不带 `groups` 时词典不生效 | 同一音频，带/不带分组结果不同 |
-| A5 | `PUT /dict/{g}` 后无需重启即生效 | 写入 → 立即转写 |
-| A6 | 词典文件损坏不影响服务 | 写坏 JSON → 服务仍可转写（用旧版） |
-| A7 | 服务不可用时客户端**显式失败** | 停容器 → 客户端退出码非 0 |
-| A8 | 重启容器后模型不重新下载 | `docker restart` 后启动时间 < 10s |
+| A1 | 1.7s 中文语音端到端 ≤ 3s | `sttctl transcribe` 后看服务日志 `took=` |
+| A2 | `GET /health` 返回 `device: GPU` | `sttctl health` |
+| A3 | silk 文件可直接提交 | `sttctl transcribe x.silk` |
+| A4 | 不带 `groups` 时词典不生效 | 同一音频带/不带 `--group`，比较 `--json` 的 `raw`/`text` |
+| A5 | `PUT /dict/{g}` 后无需重启即生效 | `sttctl dict put` → 立即转写 |
+| A6 | 词典文件损坏不影响服务 | 写坏 JSON → 仍用旧版；单测 `TestCorruptFileKeepsPreviousVersion` |
+| A7 | 服务不可用时客户端**显式失败** | 停容器 → `sttctl health` 退出码非 0 |
+| A8 | 重启容器后模型不重新下载 | 模型在 `/models` 卷中，`docker restart` 不触发下载 |
 | A9 | 无核显机器可用 `STT_DEVICE=CPU` 启动 | `-e STT_DEVICE=CPU` |
+| A10 | CLI 能查/升级版本，含服务端版本 | `sttctl version` 输出两行版本；`upgrade --check` 退出码 0/10 |
+| A11 | 无 Vulkan 驱动时不崩溃 | CI 冒烟 job：GPU/CPU 两种启动均干净退出且退出码 < 128 |
+| A12 | 同一镜像靠 `STT_DEVICE` 切换 GPU/CPU | 只需一份 image，无 `:gpu`/`:cpu` tag |
 
 ---
 
 ## 13. 目录结构（交付物）
 
 ```
-stt-service/
-  DESIGN.md                 本文档
-  Dockerfile
-  src/
-    server.(go|py)          HTTP 服务
-    dict.(go|py)            词典引擎
-    audio.(go|py)           silk 解码 + ffmpeg 转 16k
-  scripts/
-    fetch-debs.sh           下载 7 个 Intel OpenCL deb
-    fetch-model.sh          从 ModelScope 下载模型（幂等）
-  sdk/
-    go/stt/client.go        Go SDK
-  skill/
-    SKILL.md                Hermes skill
+i-stt/
+  DESIGN.md                          本文档
+  README.md                          构建 / 运行 / CLI 使用说明
+  Dockerfile                         四阶段：whisper-build / go-build / silk-build / runtime
+  Makefile                           build / cli / test / docker ...
+  cmd/stt/main.go                    启动编排：锁 → 模型 → 依赖校验 → 后端 → HTTP
+  internal/config/                   环境变量解析（§6）
+  internal/dict/                     词典引擎（§5）
+  internal/audio/                    silk 识别 + silk_v3_decoder + ffmpeg
+  internal/asr/                      推理后端接口 + initial_prompt 预算
+  internal/asr/whispercpp/           whisper.cpp cgo 绑定（Vulkan）
+  internal/api/                      HTTP 契约（§4）
+  internal/instance/                 单实例文件锁
+  sdk/go/stt/                        Go SDK（零第三方依赖）
+  sdk/go/cmd/sttctl/                 CLI（§9.2）
+  scripts/build-whisper.sh           编译 whisper.cpp 静态库
+  scripts/patch-vulkan-no-driver.py  上游 ggml-vulkan 崩溃补丁（§10.3）
+  scripts/build-silk.sh              编译 silk v3 解码器
+  scripts/fetch-model.sh             幂等下载模型
+  skill/SKILL.md                     Hermes skill（§11）
+  .github/workflows/                 ci / docker(GHCR) / release(sttctl)
 ```
 
 ---
 
-## 附录 A：Intel OpenCL runtime 依赖（实测版本）
+## 附录 A：构建与运行依赖
 
-| 包 | 版本 | 来源 |
-|---|---|---|
-| `intel-opencl-icd` | 26.44.40734.8-0 | `intel/compute-runtime` releases |
-| `libze-intel-gpu1` | 26.44.40734.8-0 | 同上 |
-| `intel-ocloc` | 26.44.40734.8-0 | 同上 |
-| `libigdgmm12` | 22.10.2 | 同上 |
-| `intel-igc-core-2` | 2.43.9+23453 | `intel/intel-graphics-compiler` releases `v2.43.9` |
-| `intel-igc-opencl-2` | 2.43.9+23453 | 同上 |
-| `ocl-icd-libopencl1` | 2.3.3-1 | Debian main |
+**构建期（镜像内阶段）**
 
-版本约束：`intel-opencl-icd` 要求 `intel-igc-opencl-2 >= 2.43.9, << 2.43.9+~`，换版本时必须同步。
+| 依赖 | 用途 |
+|---|---|
+| `cmake`、`build-essential` | 编译 whisper.cpp 与 silk 解码器 |
+| `libvulkan-dev`、`glslc`、`spirv-tools` | ggml Vulkan 后端与其 shader 编译 |
+| `python3` | 构建期补丁脚本（§10.3） |
+| `golang` | 编译服务与 CLI（`GOTOOLCHAIN=local`） |
 
-验证：`clinfo -l` 应出现 `Platform #0: Intel(R) OpenCL Graphics (integrated)`。
+**运行期（最终镜像）**
+
+| 依赖 | 用途 |
+|---|---|
+| `ffmpeg` | 所有非 silk 音频解码 + 重采样到 16k 单声道 |
+| `libvulkan1`、`mesa-vulkan-drivers` | Vulkan loader + ICD（含软件实现，保证容器内始终可用） |
+| `libstdc++6` | whisper.cpp 与 silk 解码器的 C++ 运行时 |
+| `curl` | HEALTHCHECK |
+
+**自检命令**
+
+```bash
+vulkaninfo --summary        # 宿主/容器内 Vulkan 设备一览
+sttctl health               # 服务是否就绪、device 是不是 GPU
+```
+
+---
 
 ## 附录 B：排错记录
 
 | 现象 | 原因 | 处理 |
 |---|---|---|
-| `clinfo` 只有 Mesa rusticl/Clover，0 设备 | 没装 Intel runtime | 装附录 A 的 deb |
-| `RUSTICL_ENABLE=iris clinfo` 有设备，但 OpenVINO 只认 CPU | Mesa 缺 Intel 专有扩展 | 必须用 Intel 官方 runtime，Mesa 不行 |
-| Debian 源找不到 `intel-opencl-icd` | trixie 的 main + non-free 都没有 | 从 GitHub releases 下 deb |
-| 缓存目录一直不生成 | 只设了 `OV_CACHE_DIR` 环境变量 | 必须显式传 `CACHE_DIR=` 给 WhisperPipeline |
-| 客户端 14–31s | 传了相对路径 → 服务 400 → 回退 CPU | 客户端必须传绝对路径 |
-| `hf-mirror` 下载 SSL 断 | 302 回 huggingface.co，CDN 被阻断 | 改用 ModelScope |
-| 同一模型出现两份 | 两个根目录各下一份 | 统一 `$STT_MODELS_DIR`，下载前校验 MD5 |
+| CI/Docker 编译报 `cannot find module ... internal/dict` | `.gitignore` 里 `dict/` 未锚定，git 匹配到任意层级同名目录，把源码目录一起忽略 | 目录模式一律加前导 `/`（`/dict/`、`/bin/` …） |
+| `stdint.h: No such file or directory` | Debian 的 gcc/g++ 只是"推荐" `libc6-dev`，`--no-install-recommends` 装 gcc 不含头文件 | 装 `build-essential` |
+| `undefined reference to SKP_Silk_SDK_Decode` | kn007/silk-v3-decoder 的 Makefile 里 `decoder` 未正确依赖静态库，`make -j` 抢跑链接 | 串行 `make`，失败先 `make clean` 重试 |
+| 无 GPU 机器上 `SIGABRT: abort` / `vk::IncompatibleDriverError` | ggml-vulkan 的 C++ 异常穿透 C ABI | 构建期补丁（§10.3） |
+| 客户端 14–31s | 传了相对路径 → 服务 400 | 客户端必须传绝对路径 |
+| `hf-mirror` 下载 SSL 断 | 302 回 huggingface.co，CDN 被阻断 | 改用 `--url` 指定可用源 |
+| ModelScope 上找不到 `ggml-*.bin` | 该站没有 whisper.cpp 格式模型 | 手动放置或用 `--url` |
+| 同一模型出现两份 | 两个根目录各下一份 | 统一 `$STT_MODELS_DIR`，下载前校验 |
 
 ---
 
-## 附录 C：实测环境
+## 附录 C：目标环境
 
 - CPU：Intel N100（2 vCPU 可用）
 - iGPU：Intel UHD Graphics（ADL-N，24EU）
-- 容器：Debian 13 (trixie)，glibc 2.41
-- OpenVINO：2026.5.0 / openvino-genai 2026.5.0.0
+- 容器：Debian 13 (trixie)
+- 推理：whisper.cpp v1.7.4 + ggml Vulkan 后端（`GGML_OPENMP=OFF`、`GGML_NATIVE=OFF`，静态链接）
+- 模型：`ggml-small.bin`
 - 测试音频：1.70s 中文语音（"关闭主卧的空调"）
+- 待实测：端到端耗时（A1）、常驻 RSS

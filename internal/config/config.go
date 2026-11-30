@@ -38,7 +38,6 @@ type Config struct {
 	Prompt   string // STT_PROMPT
 
 	// 运行时目录
-	OVCache  string // STT_OV_CACHE（Go/Vulkan 路径不使用，保留配置兼容）
 	LockPath string // STT_LOCK
 
 	// 音频
@@ -67,7 +66,6 @@ func Load() (*Config, error) {
 		LogLevel:    strings.ToLower(env("STT_LOG", "info")),
 	}
 	c.DictPath = env("STT_DICT", filepath.Join(c.ModelsDir, "stt-dict.json"))
-	c.OVCache = env("STT_OV_CACHE", filepath.Join(c.ModelsDir, "ov-cache"))
 
 	var err error
 	if c.Threads, err = envInt("STT_THREADS", 0); err != nil {
