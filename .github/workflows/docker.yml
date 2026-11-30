@@ -44,11 +44,13 @@ jobs:
         uses: docker/metadata-action@v6
         with:
           images: ghcr.io/${{ github.repository }}
+          # 打 tag 规则（有意保持极简）：
+          #   main 分支 push      → dev（唯一的滚动 tag）
+          #   v1.2.3 / v0.0.1-rc1 → 对应的完整版本号（含预发布后缀）
+          # 不再生成 main / sha-xxxxx / 0.0 之类的 tag，避免同一份代码对应多个名字。
           tags: |
-            type=ref,event=branch
+            type=raw,value=dev,enable={{is_default_branch}}
             type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=sha
           labels: |
             org.opencontainers.image.title=i-stt
             org.opencontainers.image.description=本地语音转写服务（whisper.cpp + Vulkan）

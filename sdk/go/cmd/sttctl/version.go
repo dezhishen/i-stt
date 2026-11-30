@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -126,6 +127,7 @@ type ghRelease struct {
 	TagName string    `json:"tag_name"`
 	Name    string    `json:"name"`
 	HTMLURL string    `json:"html_url"`
+	Draft   bool      `json:"draft"`
 	Assets  []ghAsset `json:"assets"`
 }
 
@@ -139,16 +141,66 @@ func githubToken() string {
 }
 
 // fetchRelease 取最新 release（tag 为空）或指定 tag 的 release。
+//
+// GitHub 的 /releases/latest 只返回正式版；仓库里只有预发布版（如 v0.0.1-rc1）时它返回 404。
+// 因此这里做一次回退：列出 releases，取最新的非草稿条目（可能带预发布后缀）。
 func fetchRelease(ctx context.Context, repo, tag string) (*ghRelease, error) {
 	base := githubAPIBase()
-	url := fmt.Sprintf("%s/repos/%s/releases/latest", base, repo)
 	if tag != "" {
-		url = fmt.Sprintf("%s/repos/%s/releases/tags/%s", base, repo, tag)
+		rel, err := getReleaseJSON(ctx, fmt.Sprintf("%s/repos/%s/releases/tags/%s", base, repo, tag))
+		if errors.Is(err, errNotFound) {
+			return nil, fmt.Errorf("仓库 %s 上没有 tag %s 的 release", repo, tag)
+		}
+		return rel, err
 	}
 
+	rel, err := getReleaseJSON(ctx, fmt.Sprintf("%s/repos/%s/releases/latest", base, repo))
+	if err == nil {
+		return rel, nil
+	}
+	if !errors.Is(err, errNotFound) {
+		return nil, err
+	}
+
+	list, listErr := listReleases(ctx, repo)
+	if listErr != nil {
+		return nil, listErr
+	}
+	for i := range list {
+		if !list[i].Draft {
+			return &list[i], nil
+		}
+	}
+	return nil, fmt.Errorf("仓库 %s 还没有发布任何 release（打 tag 触发 release 工作流后再试）", repo)
+}
+
+var errNotFound = errors.New("github: not found")
+
+func getReleaseJSON(ctx context.Context, url string) (*ghRelease, error) {
+	var rel ghRelease
+	if err := getJSON(ctx, url, &rel); err != nil {
+		return nil, err
+	}
+	if rel.TagName == "" {
+		return nil, fmt.Errorf("release 里没有 tag_name")
+	}
+	return &rel, nil
+}
+
+// listReleases 返回最近的 release（含预发布，按创建时间倒序）。
+func listReleases(ctx context.Context, repo string) ([]ghRelease, error) {
+	url := fmt.Sprintf("%s/repos/%s/releases?per_page=20", githubAPIBase(), repo)
+	var list []ghRelease
+	if err := getJSON(ctx, url, &list); err != nil {
+		return nil, err
+	}
+	return list, nil
+}
+
+func getJSON(ctx context.Context, url string, out any) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	if t := githubToken(); t != "" {
@@ -157,33 +209,25 @@ func fetchRelease(ctx context.Context, repo, tag string) (*ghRelease, error) {
 
 	res, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("请求 %s 失败: %w", url, err)
+		return fmt.Errorf("请求 %s 失败: %w", url, err)
 	}
 	defer res.Body.Close()
 
 	body, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
 	if err != nil {
-		return nil, err
+		return err
 	}
 	switch res.StatusCode {
 	case http.StatusOK:
 	case http.StatusNotFound:
-		if tag == "" {
-			return nil, fmt.Errorf("仓库 %s 还没有发布任何 release（打 tag 触发 release 工作流后再试）", repo)
-		}
-		return nil, fmt.Errorf("仓库 %s 上没有 tag %s 的 release", repo, tag)
+		return errNotFound
 	default:
-		return nil, fmt.Errorf("GitHub API 返回 %d: %s", res.StatusCode, strings.TrimSpace(string(body)))
+		return fmt.Errorf("GitHub API 返回 %d: %s", res.StatusCode, strings.TrimSpace(string(body)))
 	}
-
-	var rel ghRelease
-	if err := json.Unmarshal(body, &rel); err != nil {
-		return nil, fmt.Errorf("解析 release 失败: %w", err)
+	if err := json.Unmarshal(body, out); err != nil {
+		return fmt.Errorf("解析 GitHub 响应失败: %w", err)
 	}
-	if rel.TagName == "" {
-		return nil, fmt.Errorf("release 里没有 tag_name")
-	}
-	return &rel, nil
+	return nil
 }
 
 // ---------------------------------------------------------------- version

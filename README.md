@@ -95,6 +95,14 @@ docker run -d --name stt -e STT_DEVICE=CPU -v "$PWD/models:/models" \
   -v "$PWD/dict:/dict" -p 127.0.0.1:8788:8788 stt:latest
 ```
 
+镜像只有在打 tag 时才发布带版本号的名字，`main` 分支只有滚动的 `dev`：
+
+| 触发 | 镜像 tag | 示例 |
+|---|---|---|
+| push 到 `main` | `dev` | `ghcr.io/dezhishen/i-stt:dev` |
+| push tag `v1.2.3` | `1.2.3` | `ghcr.io/dezhishen/i-stt:1.2.3` |
+| push tag `v0.0.1-rc1` | `0.0.1-rc1` | `ghcr.io/dezhishen/i-stt:0.0.1-rc1` |
+
 ## 冒烟测试 / 日常操作（用 `sttctl`）
 
 `sttctl` 是**从 SDK 构建**的 CLI（`sdk/go/cmd/sttctl`），SKILL 与脚本都用它，不要直接 curl。

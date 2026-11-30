@@ -62,8 +62,14 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           set -eu
+          # 带预发布后缀（如 v0.0.1-rc1）的 tag 自动标成 prerelease。
+          # 注意：GitHub 的 /releases/latest 不返回 prerelease，sttctl 已做回退（见 fetchRelease）。
+          prerelease=""
+          case "${TAG}" in
+            *-*) prerelease="--prerelease" ;;
+          esac
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" dist/* --clobber
           else
-            gh release create "${TAG}" dist/* --generate-notes --title "${TAG}"
+            gh release create "${TAG}" dist/* --generate-notes --title "${TAG}" ${prerelease}
           fi

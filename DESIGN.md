@@ -356,6 +356,16 @@ docker run -d --name stt --restart=always \
 - 无核显机器：去掉 `--device` / `--group-add`，加 `-e STT_DEVICE=CPU`
 - 镜像自带 `mesa-vulkan-drivers`，容器内始终有可用 ICD；要用宿主 GPU 仍需透传 `/dev/dri`
 
+**镜像 tag 规则**（刻意保持极简，一份代码只对应一个名字）：
+
+| 触发 | 产出的 tag |
+|---|---|
+| push 到 `main` | 仅 `dev`（滚动开发版） |
+| push tag `v1.2.3` | `1.2.3` |
+| push tag `v0.0.1-rc1` | `0.0.1-rc1`（预发布） |
+
+不生成 `main` / `sha-xxxxx` / `0.0` 之类的额外 tag。
+
 ### 8.3 健康检查
 
 ```dockerfile
@@ -444,6 +454,9 @@ CLI 从 SDK 构建（`sdk/go/cmd/sttctl`），不引入第二套协议；skill �
 4. 当前版本无法比较时要求 `--force`
 5. 发版：打 `v*` tag → `.github/workflows/release.yml` 交叉编译
    linux/darwin/windows × amd64/arm64 并上传 checksums；同一 tag 也是服务镜像的版本
+   带 `-` 的 tag（如 `v0.0.1-rc1`）会被标成 GitHub prerelease
+6. GitHub 的 `/releases/latest` 不含预发布版：只有预发布时该接口返回 404，`sttctl` 会回退到
+   `/releases` 列表取最新的非草稿条目
 
 ### 9.3 其他语言
 
