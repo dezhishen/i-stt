@@ -99,7 +99,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: third_party/whisper.cpp
-          key: whisper-${{ env.WHISPER_VERSION }}-vulkan-${{ hashFiles('scripts/build-whisper.sh') }}
+          key: whisper-${{ env.WHISPER_VERSION }}-vulkan-${{ hashFiles('scripts/build-whisper.sh', 'scripts/patch-vulkan-no-driver.py') }}
 
       - name: 编译 whisper.cpp
         run: ./scripts/build-whisper.sh
@@ -107,24 +107,43 @@ jobs:
       - name: 编译服务（生产构建）
         run: CGO_ENABLED=1 go build -tags whispercpp -trimpath -o bin/stt ./cmd/stt
 
-      - name: 冒烟检查（模型无效 / 无 GPU 时必须显式失败）
+      - name: 冒烟检查（模型无效 / 无 GPU 时必须显式失败，不得崩溃）
         run: |
           set +e
           mkdir -p /tmp/stt-models
           printf 'ggml\x01\x00\x00\x00' > /tmp/stt-models/ggml-small.bin
           STT_MODELS_DIR=/tmp/stt-models STT_DEVICE=GPU STT_PORT=18788 timeout 10 ./bin/stt > /tmp/smoke.log 2>&1
-          code=$?
+          gpu_code=$?
+          STT_MODELS_DIR=/tmp/stt-models STT_DEVICE=CPU STT_PORT=18788 timeout 10 ./bin/stt > /tmp/smoke-cpu.log 2>&1
+          cpu_code=$?
           set -e
+
+          echo "== GPU 模式（期望：明确报错）=="
           cat /tmp/smoke.log
-          if [ "$code" -eq 0 ]; then
-            echo "::error::服务不应在无效模型 / 无 GPU 的情况下启动成功"
-            exit 1
+          echo "== CPU 模式（期望：跳过 GPU、卡在无效模型）=="
+          cat /tmp/smoke-cpu.log
+
+          fail=0
+          # 退出码 0 / 124（卡住）都说明服务没按预期失败
+          for code in "$gpu_code" "$cpu_code"; do
+            if [ "$code" -eq 0 ] || [ "$code" -eq 124 ]; then
+              echo "::error::服务不应启动成功或卡住（exit=$code）"
+              fail=1
+            fi
+          done
+          # 崩溃（SIGABRT=134 / SIGSEGV=139）也不可接受
+          for code in "$gpu_code" "$cpu_code"; do
+            if [ "$code" -ge 128 ]; then
+              echo "::error::进程应干净退出，实际被信号杀死（exit=$code）"
+              fail=1
+            fi
+          done
+          grep -qE "要求 GPU|加载模型失败" /tmp/smoke.log || { echo "::error::GPU 模式没有给出预期错误"; fail=1; }
+          grep -q "加载模型失败" /tmp/smoke-cpu.log || { echo "::error::CPU 模式没有走到模型加载"; fail=1; }
+          if grep -q "no usable Vulkan driver" /tmp/smoke-cpu.log; then
+            echo "::notice::ggml-vulkan 已降级（无驱动），符合预期"
           fi
-          if [ "$code" -eq 124 ]; then
-            echo "::error::服务卡住了（不应出现）"
-            exit 1
-          fi
-          grep -qE "要求 GPU|加载模型失败" /tmp/smoke.log
+          exit "$fail"
 
       - name: 上传二进制
         uses: actions/upload-artifact@v7

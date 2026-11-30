@@ -31,6 +31,17 @@ if [ "$GGML_VULKAN" = "ON" ] && ! command -v glslc >/dev/null 2>&1; then
   exit 1
 fi
 
+# 上游 bug：没有可用 Vulkan 驱动时 ggml_vk_instance_init() 抛出的 C++ 异常
+# 会穿透 C ABI 触发 SIGABRT（GPU 模式与 CPU 模式都会崩）。构建期打补丁。
+if [ "$GGML_VULKAN" = "ON" ]; then
+  if [ "${STT_SKIP_VK_PATCH:-0}" = "1" ]; then
+    echo "==> 跳过 ggml-vulkan 补丁（STT_SKIP_VK_PATCH=1）"
+  else
+    python3 "$ROOT/scripts/patch-vulkan-no-driver.py" \
+      "$SRC/ggml/src/ggml-vulkan/ggml-vulkan.cpp"
+  fi
+fi
+
 echo "==> 配置 CMake（GGML_VULKAN=$GGML_VULKAN）"
 cmake -S "$SRC" -B "$SRC/build" \
   -DCMAKE_BUILD_TYPE=Release \
