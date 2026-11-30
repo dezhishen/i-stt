@@ -85,7 +85,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            cmake make g++ libvulkan-dev glslc spirv-tools
+            cmake make g++ python3 libvulkan-dev glslc spirv-tools
 
       - name: 缓存 whisper.cpp 构建产物
         uses: actions/cache@v4
