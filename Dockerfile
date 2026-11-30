@@ -6,8 +6,10 @@
 
 # ---------------------------------------------------------------- whisper.cpp
 FROM debian:trixie-slim AS whisper-build
+# build-essential 必须装：Debian 的 gcc/g++ 只是 *推荐* libc6-dev，
+# 用 --no-install-recommends 单独装 g++ 会得到 "stdint.h: No such file"
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates git cmake make g++ \
+      ca-certificates git cmake build-essential \
       libvulkan-dev glslc spirv-tools python3 \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
@@ -17,7 +19,7 @@ RUN bash scripts/build-whisper.sh
 # ---------------------------------------------------------------- go 二进制
 FROM debian:trixie-slim AS go-build
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates golang g++ libvulkan-dev \
+      ca-certificates golang build-essential libvulkan-dev \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 ENV GOTOOLCHAIN=local
@@ -33,7 +35,7 @@ RUN CGO_ENABLED=1 go build -tags whispercpp -trimpath \
 # ---------------------------------------------------------------- silk 解码器
 FROM debian:trixie-slim AS silk-build
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates git make gcc \
+      ca-certificates git build-essential \
  && rm -rf /var/lib/apt/lists/*
 COPY scripts/ /tmp/scripts/
 RUN bash /tmp/scripts/build-silk.sh --prefix /out && ls -l /out

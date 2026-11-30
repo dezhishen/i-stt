@@ -125,3 +125,21 @@ jobs:
           path: bin/stt
           retention-days: 7
           if-no-files-found: error
+
+  silk-build:
+    name: Build silk decoder (Debian)
+    # 直接在 Dockerfile 的 silk-build 阶段里构建，复现真实的 debian:trixie-slim 环境。
+    # 曾经因为该阶段只装了 gcc（缺 libc6-dev）导致 stdint.h 找不到，这个 job 专门守住它。
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Build silk-build stage
+        run: docker build --target silk-build -t i-stt-silk:ci .
+
+      - name: 校验解码器可用
+        run: |
+          docker run --rm --entrypoint /out/silk_v3_decoder i-stt-silk:ci > /tmp/usage.txt 2>&1 || true
+          cat /tmp/usage.txt
+          grep -qi 'usage' /tmp/usage.txt

@@ -27,19 +27,43 @@ if [ ! -d "$SRC/.git" ] && [ ! -f "$SRC/README.md" ]; then
   git clone --depth 1 --branch "$SILK_REF" "$SILK_REPO" "$SRC"
 fi
 
+# 预检：编译 silk 需要 C 标准库头文件。
+# Debian/Ubuntu 上 gcc 只是 *推荐* libc6-dev，用 --no-install-recommends 装 gcc
+# 会得到 "stdint.h: No such file or directory"（Docker 构建曾因此失败）。
+require_c_headers() {
+  local tmp
+  tmp="$(mktemp -d)"
+  printf 'int main(void){return 0;}\n' > "$tmp/t.c"
+  if ! gcc -o "$tmp/t" "$tmp/t.c" >"$tmp/log" 2>&1; then
+    echo "!! 无法编译最小 C 程序，缺少 libc 开发头文件：" >&2
+    sed 's/^/   /' "$tmp/log" >&2
+    echo "   Debian/Ubuntu 修复：apt-get install -y --no-install-recommends build-essential" >&2
+    rm -rf "$tmp"
+    return 1
+  fi
+  rm -rf "$tmp"
+  return 0
+}
+
 build() {
   local dir="$1"
+  [ -f "$dir/Makefile" ] || return 1
   echo "==> 尝试编译 $dir"
-  if [ -f "$dir/Makefile" ]; then
-    make -C "$dir" -j"$(nproc 2>/dev/null || echo 2)" || return 1
+  # 必须串行：上游 Makefile 的 decoder 目标没有正确依赖 libSKP_SILK_SDK.a，
+  # make -j 会在静态库写完之前就去链接，报 SKP_Silk_SDK_Decode 未定义。
+  if make -C "$dir"; then
     return 0
   fi
-  return 1
+  echo "==> 编译失败，清理后重试一次"
+  make -C "$dir" clean >/dev/null 2>&1 || true
+  make -C "$dir"
 }
+
+require_c_headers || exit 1
 
 if ! build "$SRC/silk" && ! build "$SRC"; then
   echo "!! silk 解码器编译失败。请手动编译后安装为 $PREFIX/silk_v3_decoder" >&2
-  echo "   参考：https://github.com/kn007/silk-v3-decoder" >&2
+  echo "   参考：https://github.com/kn007/silk-v3-decoder（用法：decoder in.bit out.pcm）" >&2
   exit 1
 fi
 
@@ -52,5 +76,13 @@ fi
 
 echo "==> 安装 $BIN -> $PREFIX/silk_v3_decoder"
 install -D -m 0755 "$BIN" "$PREFIX/silk_v3_decoder"
-"$PREFIX/silk_v3_decoder" 2>&1 | head -n 3 || true
+
+# 解码器无参数时会打印 usage 并以非 0 退出，这里只做存在性验证。
+usage="$("$PREFIX/silk_v3_decoder" 2>&1 || true)"
+if ! printf '%s' "$usage" | grep -qi 'usage'; then
+  echo "!! $PREFIX/silk_v3_decoder 不像一个可用的 silk 解码器：" >&2
+  printf '%s\n' "$usage" | head -n 5 >&2
+  exit 1
+fi
+printf '%s\n' "$usage" | head -n 2
 echo "==> 完成"
