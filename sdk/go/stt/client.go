@@ -1,0 +1,278 @@
+// Package stt 是本地语音转写服务的 Go SDK（DESIGN.md §9.1）。
+//
+// 设计原则：
+//   - 零第三方依赖（只用 net/http + encoding/json）
+//   - 每个调用都接受 context，默认 60s 超时
+//   - 错误类型化，可用 errors.Is 判断；服务不可用时**显式失败**，绝不静默降级（验收 A7）
+package stt
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+)
+
+// DefaultTimeout 是默认的单次请求超时。
+const DefaultTimeout = 60 * time.Second
+
+// 类型化错误。
+var (
+	// ErrNotFound 表示输入不可用（路径不存在 / 非绝对路径）。
+	ErrNotFound = errors.New("stt: input not found")
+	// ErrServiceUnavailable 表示服务不可达（连接失败、超时）。
+	ErrServiceUnavailable = errors.New("stt: service unavailable")
+	// ErrTranscribe 表示服务端处理失败（解码或推理错误）。
+	ErrTranscribe = errors.New("stt: transcription failed")
+	// ErrBadRequest 表示请求本身不合法。
+	ErrBadRequest = errors.New("stt: bad request")
+)
+
+// Error 携带 HTTP 状态与服务端返回的错误文本。
+type Error struct {
+	Status  int
+	Message string
+	kind    error
+}
+
+func (e *Error) Error() string {
+	if e.Status == 0 {
+		return fmt.Sprintf("%v: %s", e.kind, e.Message)
+	}
+	return fmt.Sprintf("%v (HTTP %d): %s", e.kind, e.Status, e.Message)
+}
+
+// Unwrap 让 errors.Is/As 可以匹配到哨兵错误。
+func (e *Error) Unwrap() error { return e.kind }
+
+// ---------------------------------------------------------------- 数据类型
+
+// TranscribeRequest 是 POST /transcribe 的请求体。
+type TranscribeRequest struct {
+	// Path 必须是服务端可见的绝对路径。
+	Path string `json:"path"`
+	// Language 是 ISO-639-1 语言码，空表示服务端默认（zh）。
+	Language string `json:"language,omitempty"`
+	// Groups 是启用的词典分组；空/缺省表示不启用任何词典。
+	Groups []string `json:"groups,omitempty"`
+}
+
+// TranscribeResponse 是 POST /transcribe 的响应。
+type TranscribeResponse struct {
+	Text   string   `json:"text"`
+	Raw    string   `json:"raw"`
+	Device string   `json:"device"`
+	Groups []string `json:"groups"`
+	Dur    float64  `json:"dur"`
+}
+
+// Health 是 GET /health 的响应。
+type Health struct {
+	OK     bool   `json:"ok"`
+	Device string `json:"device"`
+	Model  string `json:"model"`
+}
+
+// DictPair 是一条确定性替换规则。
+type DictPair struct {
+	From string `json:"from"`
+	To   string `json:"to"`
+}
+
+// DictGroup 是一个词典分组的内容。
+type DictGroup struct {
+	Vocab   []string   `json:"vocab"`
+	Replace []DictPair `json:"replace"`
+}
+
+// DictStat 是分组摘要。
+type DictStat struct {
+	Replace int `json:"replace"`
+	Vocab   int `json:"vocab"`
+}
+
+// DictView 同时承载 GET /dict 的两种响应形态：
+//   - 不带 groups：Available + Hint
+//   - 带 groups：Groups + Replace + Vocab + PromptChars
+type DictView struct {
+	Groups      []string            `json:"groups,omitempty"`
+	Replace     []DictPair          `json:"replace,omitempty"`
+	Vocab       []string            `json:"vocab,omitempty"`
+	PromptChars int                 `json:"prompt_chars,omitempty"`
+	Available   map[string]DictStat `json:"available,omitempty"`
+	Hint        string              `json:"hint,omitempty"`
+}
+
+// ---------------------------------------------------------------- Client
+
+// Client 是服务客户端。
+type Client struct {
+	// BaseURL 形如 http://127.0.0.1:8788。
+	BaseURL string
+	// HTTP 可复用，便于连接池复用。
+	HTTP *http.Client
+}
+
+// Option 用于定制 Client。
+type Option func(*Client)
+
+// WithHTTPClient 注入自定义 http.Client（例如带 trace 的场景）。
+func WithHTTPClient(h *http.Client) Option {
+	return func(c *Client) {
+		if h != nil {
+			c.HTTP = h
+		}
+	}
+}
+
+// WithTimeout 设置超时（默认 60s）。
+func WithTimeout(d time.Duration) Option {
+	return func(c *Client) {
+		if d > 0 {
+			c.HTTP = &http.Client{Timeout: d}
+		}
+	}
+}
+
+// New 构造客户端。baseURL 末尾的 "/" 会被忽略。
+func New(baseURL string, opts ...Option) *Client {
+	c := &Client{
+		BaseURL: strings.TrimRight(baseURL, "/"),
+		HTTP:    &http.Client{Timeout: DefaultTimeout},
+	}
+	for _, o := range opts {
+		o(c)
+	}
+	return c
+}
+
+// Transcribe 提交一段音频的路径进行转写。
+func (c *Client) Transcribe(ctx context.Context, req TranscribeRequest) (*TranscribeResponse, error) {
+	var out TranscribeResponse
+	if err := c.do(ctx, http.MethodPost, "/transcribe", req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// Health 探活。注意服务端只有在模型加载完成后才会返回 ok=true。
+func (c *Client) Health(ctx context.Context) (*Health, error) {
+	var out Health
+	if err := c.do(ctx, http.MethodGet, "/health", nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// GetDict 查询词典。groups 为空时返回分组摘要。
+func (c *Client) GetDict(ctx context.Context, groups []string) (*DictView, error) {
+	path := "/dict"
+	if len(groups) > 0 {
+		path += "?groups=" + url.QueryEscape(strings.Join(groups, ","))
+	}
+	var out DictView
+	if err := c.do(ctx, http.MethodGet, path, nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// PutDictGroup 整体替换一个分组（幂等），写入后立即生效。
+func (c *Client) PutDictGroup(ctx context.Context, name string, body DictGroup) error {
+	if body.Vocab == nil {
+		body.Vocab = []string{}
+	}
+	if body.Replace == nil {
+		body.Replace = []DictPair{}
+	}
+	return c.do(ctx, http.MethodPut, "/dict/"+url.PathEscape(name), body, nil)
+}
+
+// DeleteDictGroup 删除一个分组（分组不存在时也返回成功）。
+func (c *Client) DeleteDictGroup(ctx context.Context, name string) error {
+	return c.do(ctx, http.MethodDelete, "/dict/"+url.PathEscape(name), nil, nil)
+}
+
+// ---------------------------------------------------------------- 内部实现
+
+func (c *Client) do(ctx context.Context, method, path string, in, out any) error {
+	var body io.Reader
+	if in != nil {
+		data, err := json.Marshal(in)
+		if err != nil {
+			return fmt.Errorf("stt: 序列化请求失败: %w", err)
+		}
+		body = bytes.NewReader(data)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, method, c.BaseURL+path, body)
+	if err != nil {
+		return fmt.Errorf("stt: 构造请求失败: %w", err)
+	}
+	if in != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	req.Header.Set("Accept", "application/json")
+
+	res, err := c.HTTP.Do(req)
+	if err != nil {
+		// 服务不可用必须显式失败，调用方自行决定如何处理（验收 A7）。
+		return &Error{Message: err.Error(), kind: ErrServiceUnavailable}
+	}
+	defer res.Body.Close()
+
+	data, err := io.ReadAll(io.LimitReader(res.Body, 8<<20))
+	if err != nil {
+		return fmt.Errorf("stt: 读取响应失败: %w", err)
+	}
+
+	if res.StatusCode >= 400 {
+		return newHTTPError(res.StatusCode, data)
+	}
+	if out == nil {
+		return nil
+	}
+	if err := json.Unmarshal(data, out); err != nil {
+		return fmt.Errorf("stt: 解析响应失败: %w（body=%s）", err, truncate(string(data)))
+	}
+	return nil
+}
+
+func newHTTPError(status int, data []byte) error {
+	var payload struct {
+		Error string `json:"error"`
+	}
+	msg := truncate(string(data))
+	if err := json.Unmarshal(data, &payload); err == nil && payload.Error != "" {
+		msg = payload.Error
+	}
+
+	var kind error
+	switch {
+	case status == http.StatusBadRequest && strings.Contains(msg, "input not found"):
+		kind = ErrNotFound
+	case status == http.StatusBadRequest:
+		kind = ErrBadRequest
+	case status == http.StatusServiceUnavailable:
+		kind = ErrServiceUnavailable
+	case status >= 500:
+		kind = ErrTranscribe
+	default:
+		kind = ErrBadRequest
+	}
+	return &Error{Status: status, Message: msg, kind: kind}
+}
+
+func truncate(s string) string {
+	const max = 512
+	if len(s) > max {
+		return s[:max] + "..."
+	}
+	return s
+}

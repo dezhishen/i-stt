@@ -1,0 +1,7 @@
+third_party/
+models/
+cache/
+dict/
+bin/
+*.silk
+*.pcm

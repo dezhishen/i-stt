@@ -1,0 +1,224 @@
+// Package config 集中解析所有可变项（DESIGN.md §6，需求 R4）。
+//
+// 原则：启动时一次性读环境变量，之后不再读取；任何非法配置都在启动阶段显式失败，
+// 不做"探测 + 降级"。
+package config
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// defaultPrompt 是内置的中文领域提示词，可用 STT_PROMPT 覆盖。
+const defaultPrompt = "以下是普通话的句子，请转写为简体中文。"
+
+// Config 是服务的完整运行期配置。
+type Config struct {
+	// 模型
+	ModelsDir string // STT_MODELS_DIR
+	Model     string // STT_MODEL
+	ModelDir  string // STT_MODEL_DIR（绝对路径，优先级最高）
+	ModelPath string // 解析后的模型文件绝对路径
+
+	// 推理
+	Device  string // STT_DEVICE: GPU / CPU / GPU.N
+	Threads int    // STT_THREADS, 0 = 由后端决定
+
+	// HTTP
+	Bind string // STT_BIND
+	Port string // STT_PORT
+
+	// 词典
+	DictPath string // STT_DICT
+	Prompt   string // STT_PROMPT
+
+	// 运行时目录
+	OVCache  string // STT_OV_CACHE（Go/Vulkan 路径不使用，保留配置兼容）
+	LockPath string // STT_LOCK
+
+	// 音频
+	FFmpeg      string        // STT_FFMPEG
+	SilkDecoder string        // STT_SILK_DECODER
+	SilkRate    int           // STT_SILK_RATE
+	MaxDuration time.Duration // STT_MAX_DURATION
+
+	// 日志
+	LogLevel string // STT_LOG
+}
+
+// Load 从环境变量构建配置，不校验文件系统。
+func Load() (*Config, error) {
+	c := &Config{
+		ModelsDir:   env("STT_MODELS_DIR", "/models"),
+		Model:       env("STT_MODEL", "ggml-small.bin"),
+		ModelDir:    env("STT_MODEL_DIR", ""),
+		Device:      strings.ToUpper(env("STT_DEVICE", "GPU")),
+		Bind:        env("STT_BIND", "127.0.0.1"),
+		Port:        env("STT_PORT", "8788"),
+		Prompt:      env("STT_PROMPT", defaultPrompt),
+		LockPath:    env("STT_LOCK", "/tmp/stt-gpu-server.lock"),
+		FFmpeg:      env("STT_FFMPEG", "ffmpeg"),
+		SilkDecoder: env("STT_SILK_DECODER", "silk_v3_decoder"),
+		LogLevel:    strings.ToLower(env("STT_LOG", "info")),
+	}
+	c.DictPath = env("STT_DICT", filepath.Join(c.ModelsDir, "stt-dict.json"))
+	c.OVCache = env("STT_OV_CACHE", filepath.Join(c.ModelsDir, "ov-cache"))
+
+	var err error
+	if c.Threads, err = envInt("STT_THREADS", 0); err != nil {
+		return nil, err
+	}
+	if c.SilkRate, err = envInt("STT_SILK_RATE", 24000); err != nil {
+		return nil, err
+	}
+	maxDur, err := envInt("STT_MAX_DURATION", 300)
+	if err != nil {
+		return nil, err
+	}
+	c.MaxDuration = time.Duration(maxDur) * time.Second
+
+	if _, err := strconv.Atoi(c.Port); err != nil {
+		return nil, fmt.Errorf("config: STT_PORT 必须是数字: %q", c.Port)
+	}
+	if _, err := ParseDevice(c.Device); err != nil {
+		return nil, err
+	}
+	if c.Threads < 0 {
+		return nil, fmt.Errorf("config: STT_THREADS 不能为负: %d", c.Threads)
+	}
+	if c.SilkRate <= 0 {
+		return nil, fmt.Errorf("config: STT_SILK_RATE 必须为正: %d", c.SilkRate)
+	}
+	if c.MaxDuration <= 0 {
+		return nil, fmt.Errorf("config: STT_MAX_DURATION 必须为正")
+	}
+	return c, nil
+}
+
+// ResolveModelPath 按 DESIGN.md §6 的优先级解析模型文件：
+// STT_MODEL_DIR > STT_MODELS_DIR/STT_MODEL。允许目标是目录（取其中唯一的模型文件）。
+func (c *Config) ResolveModelPath() (string, error) {
+	candidate := c.ModelDir
+	if candidate == "" {
+		candidate = filepath.Join(c.ModelsDir, c.Model)
+	}
+	if !filepath.IsAbs(candidate) {
+		abs, err := filepath.Abs(candidate)
+		if err != nil {
+			return "", fmt.Errorf("config: 无法解析模型路径 %q: %w", candidate, err)
+		}
+		candidate = abs
+	}
+
+	st, err := os.Stat(candidate)
+	if err != nil {
+		return "", fmt.Errorf("config: 模型不存在: %s（检查 STT_MODEL_DIR / STT_MODELS_DIR+STT_MODEL）", candidate)
+	}
+	if !st.IsDir() {
+		c.ModelPath = candidate
+		return candidate, nil
+	}
+
+	// 目录：取唯一的模型文件（.bin/.gguf）。
+	entries, err := os.ReadDir(candidate)
+	if err != nil {
+		return "", fmt.Errorf("config: 无法读取模型目录 %s: %w", candidate, err)
+	}
+	var files []string
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		switch strings.ToLower(filepath.Ext(e.Name())) {
+		case ".bin", ".gguf":
+			files = append(files, filepath.Join(candidate, e.Name()))
+		}
+	}
+	switch len(files) {
+	case 0:
+		return "", fmt.Errorf("config: 模型目录 %s 下没有 .bin/.gguf 模型文件", candidate)
+	case 1:
+		c.ModelPath = files[0]
+		return files[0], nil
+	default:
+		sort.Strings(files)
+		return "", fmt.Errorf("config: 模型目录 %s 下有多个模型文件，请用 STT_MODEL_DIR 指定具体文件: %s",
+			candidate, strings.Join(files, ", "))
+	}
+}
+
+// DialAddress 返回监听地址。
+func (c *Config) DialAddress() string { return c.Bind + ":" + c.Port }
+
+// BaseURL 返回本机访问地址（用于日志）。
+func (c *Config) BaseURL() string {
+	host := c.Bind
+	if host == "0.0.0.0" || host == "::" || host == "" {
+		host = "127.0.0.1"
+	}
+	return "http://" + host + ":" + c.Port
+}
+
+// DeviceKind 表示推理设备的类别。
+type DeviceKind int
+
+const (
+	DeviceCPU DeviceKind = iota
+	DeviceGPU
+)
+
+// Device 是解析后的设备描述。
+type Device struct {
+	Kind  DeviceKind
+	Index int // 仅 GPU 有意义，对应 ggml 的 GPU 设备序号
+	Raw   string
+}
+
+func (d Device) IsGPU() bool { return d.Kind == DeviceGPU }
+
+// ParseDevice 解析 STT_DEVICE：GPU / GPU.0 / GPU.1 / CPU（大小写不敏感）。
+func ParseDevice(s string) (Device, error) {
+	raw := s
+	s = strings.ToUpper(strings.TrimSpace(s))
+	if s == "" {
+		return Device{}, fmt.Errorf("config: STT_DEVICE 不能为空（GPU / CPU / GPU.N）")
+	}
+	if s == "CPU" {
+		return Device{Kind: DeviceCPU, Raw: raw}, nil
+	}
+	if s == "GPU" {
+		return Device{Kind: DeviceGPU, Raw: raw}, nil
+	}
+	if strings.HasPrefix(s, "GPU.") {
+		idx, err := strconv.Atoi(strings.TrimPrefix(s, "GPU."))
+		if err != nil || idx < 0 {
+			return Device{}, fmt.Errorf("config: 无法解析 STT_DEVICE=%q，期望 GPU / CPU / GPU.N", raw)
+		}
+		return Device{Kind: DeviceGPU, Index: idx, Raw: raw}, nil
+	}
+	return Device{}, fmt.Errorf("config: 未知的 STT_DEVICE=%q，期望 GPU / CPU / GPU.N", raw)
+}
+
+func env(key, def string) string {
+	if v, ok := os.LookupEnv(key); ok && v != "" {
+		return v
+	}
+	return def
+}
+
+func envInt(key string, def int) (int, error) {
+	v, ok := os.LookupEnv(key)
+	if !ok || v == "" {
+		return def, nil
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(v))
+	if err != nil {
+		return 0, fmt.Errorf("config: %s 必须是整数: %q", key, v)
+	}
+	return n, nil
+}

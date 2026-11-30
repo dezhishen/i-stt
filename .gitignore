@@ -1,0 +1,8 @@
+third_party/
+bin/
+models/
+cache/
+dict/
+*.silk
+*.pcm
+sdk/go/vendor/

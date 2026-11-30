@@ -1,0 +1,74 @@
+# syntax=docker/dockerfile:1.7
+#
+# 单一镜像，设备通过 STT_DEVICE 切换（DESIGN.md R8）。
+# 与 DESIGN.md §8 的差异：走 Vulkan（whisper.cpp）而非 OpenVINO/OpenCL，
+# 因此不需要附录 A 的 7 个 Intel compute-runtime deb，运行时用 Mesa ANV。
+
+# ---------------------------------------------------------------- whisper.cpp
+FROM debian:trixie-slim AS whisper-build
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates git cmake make g++ \
+      libvulkan-dev glslc spirv-tools python3 \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY scripts/ ./scripts/
+RUN bash scripts/build-whisper.sh
+
+# ---------------------------------------------------------------- go 二进制
+FROM debian:trixie-slim AS go-build
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates golang g++ libvulkan-dev \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+ENV GOTOOLCHAIN=local
+COPY --from=whisper-build /src/third_party ./third_party
+COPY go.mod ./
+COPY cmd ./cmd
+COPY internal ./internal
+RUN CGO_ENABLED=1 go build -tags whispercpp -trimpath \
+      -ldflags "-s -w -X main.version=docker" \
+      -o /out/stt ./cmd/stt \
+ && ldd /out/stt
+
+# ---------------------------------------------------------------- silk 解码器
+FROM debian:trixie-slim AS silk-build
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates git make gcc \
+ && rm -rf /var/lib/apt/lists/*
+COPY scripts/ /tmp/scripts/
+RUN bash /tmp/scripts/build-silk.sh --prefix /out && ls -l /out
+
+# ---------------------------------------------------------------- runtime
+FROM debian:trixie-slim
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates curl \
+      ffmpeg \
+      libvulkan1 mesa-vulkan-drivers \
+      libstdc++6 \
+ && rm -rf /var/lib/apt/lists/*
+
+COPY --from=go-build /out/stt /usr/local/bin/stt
+COPY --from=silk-build /out/silk_v3_decoder /usr/local/bin/silk_v3_decoder
+
+# 设备靠环境变量切换，只有一份镜像（R8）
+ENV STT_MODELS_DIR=/models \
+    STT_MODEL_DIR= \
+    STT_MODEL=ggml-small.bin \
+    STT_DEVICE=GPU \
+    STT_PORT=8788 \
+    STT_BIND=0.0.0.0 \
+    STT_DICT=/dict/stt-dict.json \
+    STT_OV_CACHE=/cache \
+    STT_LOCK=/tmp/stt-gpu-server.lock \
+    STT_SILK_DECODER=/usr/local/bin/silk_v3_decoder
+
+# 模型与词典不烤进镜像（DESIGN.md §8.1）
+VOLUME ["/models", "/cache", "/dict"]
+
+EXPOSE 8788
+
+# start-period 留给模型加载与首次 Vulkan 管线创建
+HEALTHCHECK --interval=30s --timeout=3s --start-period=90s --retries=3 \
+  CMD curl -sf http://127.0.0.1:8788/health || exit 1
+
+ENTRYPOINT ["/usr/local/bin/stt"]

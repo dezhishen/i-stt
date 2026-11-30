@@ -1,0 +1,127 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GOFLAGS: -mod=readonly
+
+jobs:
+  lint-test:
+    name: Lint & unit tests
+    # ubuntu-latest 由 GitHub 持续滚动到最新稳定版 runner 镜像
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      # go-version: stable + check-latest: 始终使用最新稳定版 Go
+      - name: Set up Go (latest stable)
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          check-latest: true
+          cache: true
+          cache-dependency-path: |
+            go.mod
+            sdk/go/go.mod
+
+      - name: go version
+        run: go version
+
+      - name: gofmt
+        run: |
+          out="$(gofmt -l ./cmd ./internal ./sdk)"
+          if [ -n "$out" ]; then
+            echo "以下文件未格式化："
+            echo "$out"
+            exit 1
+          fi
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go build（stub 后端，验证无 cgo 构建）
+        run: go build ./...
+
+      - name: go test
+        run: go test -race -count=1 ./...
+
+      - name: SDK vet + test
+        working-directory: sdk/go
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+
+  cgo-build:
+    name: Build with whisper.cpp (Vulkan)
+    runs-on: ubuntu-latest
+    env:
+      WHISPER_VERSION: v1.7.4
+      GGML_VULKAN: "ON"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Set up Go (latest stable)
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          check-latest: true
+          cache: true
+          cache-dependency-path: go.mod
+
+      - name: 安装 Vulkan 构建依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake make g++ libvulkan-dev glslc spirv-tools
+
+      - name: 缓存 whisper.cpp 构建产物
+        uses: actions/cache@v4
+        with:
+          path: third_party/whisper.cpp
+          key: whisper-${{ env.WHISPER_VERSION }}-vulkan-${{ hashFiles('scripts/build-whisper.sh') }}
+
+      - name: 编译 whisper.cpp
+        run: ./scripts/build-whisper.sh
+
+      - name: 编译服务（生产构建）
+        run: CGO_ENABLED=1 go build -tags whispercpp -trimpath -o bin/stt ./cmd/stt
+
+      - name: 冒烟检查（模型无效 / 无 GPU 时必须显式失败）
+        run: |
+          set +e
+          mkdir -p /tmp/stt-models
+          printf 'ggml\x01\x00\x00\x00' > /tmp/stt-models/ggml-small.bin
+          STT_MODELS_DIR=/tmp/stt-models STT_DEVICE=GPU STT_PORT=18788 timeout 10 ./bin/stt > /tmp/smoke.log 2>&1
+          code=$?
+          set -e
+          cat /tmp/smoke.log
+          if [ "$code" -eq 0 ]; then
+            echo "::error::服务不应在无效模型 / 无 GPU 的情况下启动成功"
+            exit 1
+          fi
+          if [ "$code" -eq 124 ]; then
+            echo "::error::服务卡住了（不应出现）"
+            exit 1
+          fi
+          grep -qE "要求 GPU|加载模型失败" /tmp/smoke.log
+
+      - name: 上传二进制
+        uses: actions/upload-artifact@v4
+        with:
+          name: stt-linux-amd64
+          path: bin/stt
+          retention-days: 7
+          if-no-files-found: error

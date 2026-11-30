@@ -1,0 +1,166 @@
+// Command stt 是本地语音转写服务的入口（DESIGN.md）。
+//
+// 启动顺序刻意做成"先校验、后加载"：任何基础设施缺失都在启动阶段显式失败，
+// 保证 GET /health 返回 ok=true 时服务确实可用（需求 R3、验收 A2）。
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/dezhishen/i-stt/internal/api"
+	"github.com/dezhishen/i-stt/internal/asr/whispercpp"
+	"github.com/dezhishen/i-stt/internal/audio"
+	"github.com/dezhishen/i-stt/internal/config"
+	"github.com/dezhishen/i-stt/internal/dict"
+	"github.com/dezhishen/i-stt/internal/instance"
+)
+
+// version 由 -ldflags "-X main.version=..." 注入。
+var version = "dev"
+
+func main() {
+	if err := run(); err != nil {
+		fmt.Fprintf(os.Stderr, "stt: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func run() error {
+	cfg, err := config.Load()
+	if err != nil {
+		return err
+	}
+	log := newLogger(cfg.LogLevel)
+	slog.SetDefault(log)
+
+	log.Info("启动 stt 服务", "version", version,
+		"device", cfg.Device, "bind", cfg.DialAddress(), "threads", cfg.Threads)
+
+	// 1) 单实例锁：必须在加载模型之前拿到
+	release, err := instance.Acquire(cfg.LockPath)
+	if err != nil {
+		return err
+	}
+	defer release()
+
+	// 2) 模型文件
+	modelPath, err := cfg.ResolveModelPath()
+	if err != nil {
+		return err
+	}
+	log.Info("模型已定位", "model", modelPath)
+
+	// 3) 外部解码工具
+	decoder := audio.New(cfg.FFmpeg, cfg.SilkDecoder, cfg.SilkRate, cfg.MaxDuration)
+	warnings, err := decoder.Check()
+	if err != nil {
+		return err
+	}
+	for _, w := range warnings {
+		log.Warn(w)
+	}
+
+	// 4) 词典（缺失/损坏都不阻断启动）
+	engine := dict.New(cfg.DictPath, log)
+	log.Info("词典就绪", "path", engine.Path(), "groups", engine.Names())
+
+	// 5) 推理后端：设备不满足要求就失败，绝不静默回退 CPU
+	device, err := config.ParseDevice(cfg.Device)
+	if err != nil {
+		return err
+	}
+	devices := whispercpp.Devices()
+	names := make([]string, 0, len(devices))
+	for _, d := range devices {
+		names = append(names, d.String())
+	}
+	log.Info("可见计算设备", "devices", names)
+
+	backend, err := whispercpp.New(whispercpp.Config{
+		ModelPath:   modelPath,
+		DeviceLabel: device.Raw,
+		UseGPU:      device.IsGPU(),
+		GPUIndex:    device.Index,
+		Threads:     cfg.Threads,
+	})
+	if err != nil {
+		return err
+	}
+	defer backend.Close()
+
+	info := backend.Info()
+	if !device.IsGPU() {
+		log.Warn("按配置以 CPU 推理：Transcribe 会明显变慢（DESIGN.md 非目标，仅用于无核显机器）")
+	}
+	log.Info("推理后端就绪", "backend", info.Backend, "device", info.Device, "model", info.Model)
+	if si := whispercpp.SystemInfo(); si != "" {
+		log.Info("whisper.cpp 自检", "info", strings.ReplaceAll(si, "\n", " | "))
+	}
+
+	// 6) HTTP
+	handler := api.New(api.Options{
+		Dict:       engine,
+		ASR:        backend,
+		Decoder:    decoder,
+		BasePrompt: cfg.Prompt,
+		Log:        log,
+	}).Handler()
+
+	srv := &http.Server{
+		Addr:              cfg.DialAddress(),
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		// 不设 WriteTimeout：转写耗时取决于音频长度与首次编译
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		log.Info("HTTP 监听中", "url", cfg.BaseURL(), "health", cfg.BaseURL()+"/health")
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+		}
+	}()
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	select {
+	case err := <-errCh:
+		return fmt.Errorf("HTTP 服务异常退出: %w", err)
+	case <-ctx.Done():
+		log.Info("收到退出信号，开始优雅关闭")
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		return fmt.Errorf("优雅关闭失败: %w", err)
+	}
+	log.Info("已退出")
+	return nil
+}
+
+func newLogger(level string) *slog.Logger {
+	var lv slog.Level
+	switch strings.ToLower(level) {
+	case "debug":
+		lv = slog.LevelDebug
+	case "warn", "warning":
+		lv = slog.LevelWarn
+	case "error":
+		lv = slog.LevelError
+	default:
+		lv = slog.LevelInfo
+	}
+	return slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: lv}))
+}
