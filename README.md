@@ -49,9 +49,9 @@ scripts/                     whisper.cpp / silk 解码器编译、上游崩溃�
 - **上游崩溃已打补丁**：`ggml-vulkan` 在无可用驱动时会 `SIGABRT`，构建期由
   `scripts/patch-vulkan-no-driver.py` 包进 try/catch（详见 `DESIGN.md` §10.3）
 
-> 模型分发是唯一的外部风险：whisper.cpp 需要 `ggml-*.bin`，ModelScope 上没有、
-> HuggingFace 直连在国内常被阻断。`scripts/fetch-model.sh` 要求用 `--url` 指定可用源，
-> 或手动把模型放进 `$STT_DATA_DIR/models`。
+> 模型分发是唯一的外部依赖风险：whisper.cpp 需要 `ggml-*.bin`，ModelScope 上没有，
+> HuggingFace 直连在国内常被阻断。服务默认从 whisper.cpp 官方模型库自动下载（见下文“运行”），
+> 国内可用 `STT_MODEL_URL` / `STT_MODEL_BASE_URL` 换成镜像。
 
 ## 构建
 
@@ -84,17 +84,24 @@ make sdk-test    # cd sdk/go && go test ./...
 
 ## 运行
 
+**模型不用自己放**：首次启动会检查 `$STT_DATA_DIR/models/ggml-small.bin`，
+不存在或有损坏就自动下载（先写 `.part`，magic/大小校验通过才 rename）。
+
 ```bash
-# 1) 模型（幂等；也可手动放到 ./data/models）
+# 1) 启动（模型缺失时自动下载；国内建议先换源）
+export STT_DATA_DIR=$PWD/data
+export STT_MODEL_URL=https://<你的镜像>/ggml-small.bin   # 可选，不设则走官方源
+./bin/stt
+
+# 想预热卷或离线部署，用脚本（与服务同一套约定，幂等）
 ./scripts/fetch-model.sh --dir ./data/models
 
 # 2) silk 解码器（微信语音必需）
 sudo ./scripts/build-silk.sh --prefix /usr/local/bin
-
-# 3) 启动
-export STT_DATA_DIR=$PWD/data
-./bin/stt
 ```
+
+关掉自动下载（比如想让容器启动失败得更快）：`STT_MODEL_AUTO_DOWNLOAD=0`。
+下载失败时错误会直接给出三条出路：换 `STT_MODEL_URL`、手动放文件、关掉自动下载。
 
 Docker（单一镜像，设备用 `STT_DEVICE` 切换）：
 
@@ -188,6 +195,10 @@ git tag v1.0.0 && git push origin v1.0.0   # 触发 Release 工作流
 | `STT_DATA_DIR` | `/data` | 数据根目录；模型与词典固定在它下面 |
 | `STT_MODEL` | `ggml-small.bin` | 模型文件名（`$STT_DATA_DIR/models/`） |
 | `STT_MODEL_DIR` | — | 高级：直接指定模型文件绝对路径 |
+| `STT_MODEL_AUTO_DOWNLOAD` | `true` | 启动时模型缺失/损坏就自动下载；`0` 关掉 |
+| `STT_MODEL_URL` | — | 完整下载直链，优先级最高 |
+| `STT_MODEL_BASE_URL` | whisper.cpp 官方模型库 | 基地址，自动拼 `<base>/<文件名>` |
+| `STT_MODEL_SHA256` | — | 可选，下载完成后校验摘要（启用后每次启动会全量读一遍） |
 | `STT_DEVICE` | `GPU` | `GPU` / `GPU.N` / `CPU`；请求 GPU 但无 GPU 设备 → 启动失败 |
 | `STT_THREADS` | `min(4, NumCPU)` | whisper 线程数 |
 | `STT_PORT` | `8788` | 监听端口 |

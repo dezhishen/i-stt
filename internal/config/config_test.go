@@ -10,6 +10,7 @@ import (
 func TestDefaults(t *testing.T) {
 	for _, k := range []string{"STT_DATA_DIR", "STT_MODEL", "STT_MODEL_DIR", "STT_DEVICE",
 		"STT_PORT", "STT_BIND", "STT_DICT", "STT_PROMPT", "STT_LOCK", "STT_THREADS",
+		"STT_MODEL_URL", "STT_MODEL_BASE_URL", "STT_MODEL_AUTO_DOWNLOAD", "STT_MODEL_SHA256",
 		"STT_LOG", "STT_LOG_FILE", "STT_LOG_MAX_SIZE", "STT_LOG_MAX_BACKUPS", "STT_LOG_MAX_AGE"} {
 		t.Setenv(k, "")
 	}
@@ -47,6 +48,60 @@ func TestDefaults(t *testing.T) {
 	if c.LogMaxSize != 10<<20 || c.LogMaxBackup != 5 || c.LogMaxAge != 7*24*time.Hour {
 		t.Fatalf("日志滚动默认值不对: size=%d backups=%d age=%s",
 			c.LogMaxSize, c.LogMaxBackup, c.LogMaxAge)
+	}
+	if !c.ModelAutoDownload {
+		t.Fatal("默认应该开启模型自动下载")
+	}
+	if want := defaultModelBaseURL + "/ggml-small.bin"; c.ModelDownloadURL(c.Model) != want {
+		t.Fatalf("ModelDownloadURL = %q, want %q", c.ModelDownloadURL(c.Model), want)
+	}
+}
+
+func TestModelDownloadURL(t *testing.T) {
+	t.Setenv("STT_MODEL_URL", "https://mirror.example/ggml-small.bin")
+	t.Setenv("STT_MODEL_BASE_URL", "https://mirror.example/base")
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := c.ModelDownloadURL("ggml-small.bin"); got != "https://mirror.example/ggml-small.bin" {
+		t.Fatalf("STT_MODEL_URL 应该优先: %q", got)
+	}
+	t.Setenv("STT_MODEL_URL", "")
+	c, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := c.ModelDownloadURL("/data/models/ggml-medium.bin"); got != "https://mirror.example/base/ggml-medium.bin" {
+		t.Fatalf("应该用 basename 拼基地址: %q", got)
+	}
+}
+
+func TestModelAutoDownloadCanBeDisabled(t *testing.T) {
+	t.Setenv("STT_MODEL_AUTO_DOWNLOAD", "off")
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.ModelAutoDownload {
+		t.Fatal("STT_MODEL_AUTO_DOWNLOAD=off 应该关掉自动下载")
+	}
+}
+
+func TestLoadRejectsBadModelSettings(t *testing.T) {
+	t.Setenv("STT_MODEL_AUTO_DOWNLOAD", "maybe")
+	if _, err := Load(); err == nil {
+		t.Fatal("非法布尔值应该报错")
+	}
+	t.Setenv("STT_MODEL_AUTO_DOWNLOAD", "1")
+	t.Setenv("STT_MODEL_SHA256", "abc")
+	if _, err := Load(); err == nil {
+		t.Fatal("非法 sha256 应该报错")
+	}
+	t.Setenv("STT_MODEL_SHA256", "")
+	t.Setenv("STT_MODEL_URL", "ftp://example/x.bin")
+	if _, err := Load(); err == nil {
+		t.Fatal("非 http(s) 下载地址应该报错")
 	}
 }
 

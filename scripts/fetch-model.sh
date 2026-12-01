@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # 幂等下载 whisper.cpp 的 ggml 模型（DESIGN.md §7.2 / §7.3）。
 #
+# 说明：服务启动时已能自动下载（STT_MODEL_AUTO_DOWNLOAD 默认开），
+# 这个脚本用于预热卷、离线环境或 CI。
+#
 # 用法：
 #   scripts/fetch-model.sh                      # 用默认候选源下载 ggml-small.bin
 #   scripts/fetch-model.sh --url <URL> [--sha256 <HASH>]
@@ -14,6 +17,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 DEST_DIR="${STT_DATA_DIR:-$ROOT/data}/models"
 NAME="ggml-small.bin"
+BASE_URL="${STT_MODEL_BASE_URL:-https://huggingface.co/ggerganov/whisper.cpp/resolve/main}"
 URL="${STT_MODEL_URL:-}"
 SHA256="${STT_MODEL_SHA256:-}"
 
@@ -34,27 +38,12 @@ mkdir -p "$DEST_DIR"
 # ModelScope 的下载 API 形状（DESIGN.md §7.3：国内 hf-mirror 会 302 回 huggingface.co 导致阻断）：
 #   https://modelscope.cn/api/v1/models/{repo}/repo?Revision=master&FilePath={file}
 #
-# 注意：ModelScope 上并不总能找到 whisper.cpp 的 ggml-*.bin（实测多个仓库 404），
-# 因此这里不内置"猜测"的候选源——猜错的 URL 只会让失败更难懂。
-# 请用 --url 指定一个确认可用的地址。
+# 默认走 whisper.cpp 官方模型库（跟服务内自动下载同一套约定）。
+# 国内直连不通时：--url 给直链，或 STT_MODEL_BASE_URL 给镜像基地址。
 if [ -z "$URL" ]; then
-  cat >&2 <<EOF
-!! 未指定模型下载地址。
-
-   whisper.cpp 需要 ggml-*.bin，而它不在 Debian/ModelScope 的常规索引里
-   （DESIGN.md §10.2 ① 已记录这个分发风险）。请二选一：
-
-   1) 用 --url 指定可用的直链：
-        scripts/fetch-model.sh --url <URL> [--sha256 <HASH>] [--name ggml-small.bin]
-
-   2) 手动把模型放到 $TARGET
-
-   参考地址形状（可用性需自行确认）：
-      https://modelscope.cn/api/v1/models/<owner>/<repo>/repo?Revision=master&FilePath=ggml-small.bin
-      https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin   # 国内常被阻断
-EOF
-  exit 1
+  URL="${BASE_URL%/}/$NAME"
 fi
+echo "==> 下载源: $URL"
 CANDIDATES=("$URL")
 
 # ggml 文件 magic：ggml / ggmf / ggjt / GGUF

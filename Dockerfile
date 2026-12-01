@@ -73,8 +73,9 @@ VOLUME ["/data"]
 
 EXPOSE 8788
 
-# start-period 留给模型加载与首次 Vulkan 管线创建
-HEALTHCHECK --interval=30s --timeout=3s --start-period=90s --retries=3 \
+# start-period 留给模型加载、首次 Vulkan 管线创建，以及首次启动时的模型下载
+# （ggml-small 约 466 MB，慢网下可能要几分钟）
+HEALTHCHECK --interval=30s --timeout=3s --start-period=300s --retries=3 \
   CMD curl -sf http://127.0.0.1:8788/health || exit 1
 
 ENTRYPOINT ["/usr/local/bin/stt"]

@@ -350,6 +350,10 @@ Vulkan 不需要 kernel 编译缓存，因此不设 `/cache` 卷。
 | `STT_DATA_DIR` | `/data` | 数据根目录；模型与词典固定在它下面，**不单独配目录** |
 | `STT_MODEL` | `ggml-small.bin` | 模型文件名（`$STT_DATA_DIR/models/`） |
 | `STT_MODEL_DIR` | — | 高级：直接指定模型文件绝对路径 |
+| `STT_MODEL_AUTO_DOWNLOAD` | `true` | 启动时模型缺失/损坏就自动下载；`0` 关掉 |
+| `STT_MODEL_URL` | — | 完整下载直链，优先级最高 |
+| `STT_MODEL_BASE_URL` | whisper.cpp 官方模型库 | 基地址，自动拼 `<base>/<文件名>` |
+| `STT_MODEL_SHA256` | — | 可选，下载完成后校验摘要（64 位十六进制；启用后每次启动会全量读一遍） |
 | `STT_DEVICE` | `GPU` | 推理设备：`GPU` / `CPU` / `GPU.N` |
 | `STT_THREADS` | `min(4, NumCPU)` | whisper 线程数 |
 | `STT_PORT` | `8788` | 监听端口 |
@@ -417,6 +421,34 @@ slog(TextHandler) -> io.MultiWriter(os.Stdout, rotatingFileWriter)
 - 没给校验值时至少检查文件头 magic（`ggml` / `ggmf` / `ggjt` / `GGUF`），不能只看"文件存在"
 - 先下到 `.part`，校验通过后再 rename，避免半截文件被当成已完成
 
+### 7.2.1 启动时自动下载
+
+手上没有模型是常态（镜像不烤模型，见 §8），所以**启动阶段就把这件事解决掉**，
+而不是让人对着 `模型不存在` 去找脚本。
+
+```
+启动
+ ├─ STT_MODEL_DIR 指定了？ → 是：只按路径找，找不到就报错（不猜）
+ └─ 否 → 看 $STT_DATA_DIR/models/STT_MODEL
+          ├─ 存在且 magic/大小合法 → 直接用
+          ├─ 存在但不可用（半截/HTML） → 警告 + 重下
+          └─ 不存在 → 按 STT_MODEL_URL / STT_MODEL_BASE_URL 下载
+```
+
+几个刻意的选择：
+
+- **校验不看"文件在不在"**：magic + 最小大小（1 MiB），否则 404 页面、被网关
+  拦下的登录页都会被当成模型，错误一直到推理时才爆
+- **下载源不猜**：默认就是 whisper.cpp 官方模型库（`STT_MODEL_BASE_URL`），
+  国内不通时用 `STT_MODEL_URL` 换镜像或手动放文件；`STT_MODEL_SHA256` 给了就校验
+- **失败就不启动**：下载失败、校验不过一律 `exit 1`，并在错误里直接给三个出路
+  （换 URL / 手动放文件 / 关掉自动下载），不静默降级到一个跑不起来的服务
+- **不卡基线**：只限连接/首包超时（60s），不限总时长，末尾再给 30 分钟总时限；
+  大文件在慢网下不会因为"客户端超时"白下
+
+首次启动会比平时慢（ggml-small 约 466 MB），容器 healthcheck 的
+`--start-period` 已相应放宽到 300s。
+
 ### 7.3 模型来源（重要约束）
 
 实测结论：
@@ -426,8 +458,10 @@ slog(TextHandler) -> io.MultiWriter(os.Stdout, rotatingFileWriter)
 | HuggingFace 直连 / `hf-mirror` | `hf-mirror` 会把请求 302 回 `huggingface.co`，CDN 连接被重置（`SSL: UNEXPECTED_EOF_WHILE_READING`），不能作为唯一来源 |
 | ModelScope | API 可用（`https://modelscope.cn/api/v1/models/{repo}/repo?Revision=master&FilePath={file}`），但**没有** whisper.cpp 需要的 `ggml-*.bin`（实测多个候选仓库 404） |
 
-因此 `scripts/fetch-model.sh` 不内置"猜测"的候选源：必须用 `--url` 指定可用直链，
-或手动把模型放进 `$STT_DATA_DIR/models`。脚本仍负责幂等、magic 校验与原子落盘。
+因此默认源只取 whisper.cpp 官方模型库（HuggingFace 上的 `ggerganov/whisper.cpp`），
+并用 `STT_MODEL_URL` / `STT_MODEL_BASE_URL` 把换源这件事交给使用者；
+`scripts/fetch-model.sh` 与服务内的自动下载（§7.2.1）用同一套约定。
+两边都负责幂等、magic 校验与原子落盘。
 
 > 这是本项目唯一无法在代码侧消除的外部依赖风险。
 
@@ -678,6 +712,8 @@ i-stt/
   Makefile                           build / cli / test / docker ...
   cmd/stt/main.go                    启动编排：锁 → 模型 → 依赖校验 → 后端 → HTTP
   internal/config/                   环境变量解析（§6）
+  internal/model/                    模型校验与自动下载（§7.2.1）
+  internal/logging/                  日志落盘与滚动（§6.1）
   internal/dict/                     词典引擎（§5）
   internal/audio/                    silk 识别 + silk_v3_decoder + ffmpeg
   internal/asr/                      推理后端接口 + initial_prompt 预算
@@ -689,7 +725,7 @@ i-stt/
   scripts/build-whisper.sh           编译 whisper.cpp 静态库
   scripts/patch-vulkan-no-driver.py  上游 ggml-vulkan 崩溃补丁（§10.3）
   scripts/build-silk.sh              编译 silk v3 解码器
-  scripts/fetch-model.sh             幂等下载模型
+  scripts/fetch-model.sh             幂等下载模型（与服务内自动下载同约定）
   skill/SKILL.md                     Hermes skill（§11）
   .github/workflows/                 ci / docker(GHCR) / release(sttctl)
 ```

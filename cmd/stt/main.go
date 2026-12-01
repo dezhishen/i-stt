@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -24,6 +25,7 @@ import (
 	"github.com/dezhishen/i-stt/internal/dict"
 	"github.com/dezhishen/i-stt/internal/instance"
 	"github.com/dezhishen/i-stt/internal/logging"
+	"github.com/dezhishen/i-stt/internal/model"
 )
 
 // version 由 -ldflags "-X main.version=..." 注入。
@@ -74,8 +76,8 @@ func run() (err error) {
 	}
 	defer release()
 
-	// 2) 模型文件
-	modelPath, err := cfg.ResolveModelPath()
+	// 2) 模型文件：缺失或损坏时按需自动下载（DESIGN.md §7.3）
+	modelPath, err := ensureModel(cfg, log)
 	if err != nil {
 		return err
 	}
@@ -177,6 +179,39 @@ func run() (err error) {
 	}
 	log.Info("已退出")
 	return nil
+}
+
+// modelDownloadTimeout 是单次自动下载的总时限。模型几百 MB，给宽一点。
+const modelDownloadTimeout = 30 * time.Minute
+
+// ensureModel 定位模型文件；默认位置缺失或损坏时按 STT_MODEL_AUTO_DOWNLOAD 下载。
+//
+// 只有"默认位置"才自动下载：STT_MODEL_DIR 是用户显式指定的路径，
+// 猜错了就是猜错了，不如直接报错让他改配置。
+func ensureModel(cfg *config.Config, log *slog.Logger) (string, error) {
+	if cfg.ModelDir == "" && cfg.ModelAutoDownload {
+		target := filepath.Join(cfg.ModelsDir(), cfg.Model)
+		ctx, cancel := context.WithTimeout(context.Background(), modelDownloadTimeout)
+		defer cancel()
+
+		res, err := model.Ensure(ctx, model.Spec{
+			Path:   target,
+			URL:    cfg.ModelDownloadURL(cfg.Model),
+			SHA256: cfg.ModelSHA256,
+			Log:    log,
+		})
+		if err != nil {
+			return "", fmt.Errorf("模型自动下载失败（可用 STT_MODEL_URL 指定镜像，或手动放到 %s，或 STT_MODEL_AUTO_DOWNLOAD=0 关掉自动下载）: %w",
+				target, err)
+		}
+		if res.Downloaded {
+			log.Info("模型下载完成", "model", res.Path,
+				"size", model.HumanBytes(res.Bytes),
+				"took", res.Took.Round(time.Second).String(),
+				"from", res.Source)
+		}
+	}
+	return cfg.ResolveModelPath()
 }
 
 func newLogger(w io.Writer, level string) *slog.Logger {

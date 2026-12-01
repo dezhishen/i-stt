@@ -6,6 +6,7 @@ package config
 
 import (
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -17,6 +18,10 @@ import (
 // defaultPrompt 是内置的中文领域提示词，可用 STT_PROMPT 覆盖。
 const defaultPrompt = "以下是普通话的句子，请转写为简体中文。"
 
+// defaultModelBaseURL 是 whisper.cpp 官方模型库（DESIGN.md §7.3）。
+// 国内直连不稳定，可用 STT_MODEL_BASE_URL / STT_MODEL_URL 换成镜像。
+const defaultModelBaseURL = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main"
+
 // Config 是服务的完整运行期配置。
 type Config struct {
 	// 数据目录：所有落盘内容固定在它下面，不再拿目录结构当配置项
@@ -26,6 +31,12 @@ type Config struct {
 	Model     string // STT_MODEL（默认 ggml-small.bin）
 	ModelDir  string // STT_MODEL_DIR（高级：直接指定模型文件绝对路径）
 	ModelPath string // 解析后的模型文件绝对路径
+
+	// 模型自动下载（仅当没设 STT_MODEL_DIR 时生效）
+	ModelAutoDownload bool   // STT_MODEL_AUTO_DOWNLOAD，默认 true
+	ModelURL          string // STT_MODEL_URL：完整直链，优先级最高
+	ModelBaseURL      string // STT_MODEL_BASE_URL：基地址，默认 whisper.cpp 官方源
+	ModelSHA256       string // STT_MODEL_SHA256：可选，下完校验
 
 	// 推理
 	Device  string // STT_DEVICE: GPU / CPU / GPU.N
@@ -62,22 +73,37 @@ type Config struct {
 // Load 从环境变量构建配置，不校验文件系统。
 func Load() (*Config, error) {
 	c := &Config{
-		DataDir:     env("STT_DATA_DIR", "/data"),
-		Model:       env("STT_MODEL", "ggml-small.bin"),
-		ModelDir:    env("STT_MODEL_DIR", ""),
-		Device:      strings.ToUpper(env("STT_DEVICE", "GPU")),
-		Bind:        env("STT_BIND", "127.0.0.1"),
-		Port:        env("STT_PORT", "8788"),
-		Prompt:      env("STT_PROMPT", defaultPrompt),
-		LockPath:    env("STT_LOCK", "/tmp/stt-gpu-server.lock"),
-		FFmpeg:      env("STT_FFMPEG", "ffmpeg"),
-		SilkDecoder: env("STT_SILK_DECODER", "silk_v3_decoder"),
-		LogLevel:    strings.ToLower(env("STT_LOG", "info")),
+		DataDir:      env("STT_DATA_DIR", "/data"),
+		Model:        env("STT_MODEL", "ggml-small.bin"),
+		ModelDir:     env("STT_MODEL_DIR", ""),
+		ModelURL:     env("STT_MODEL_URL", ""),
+		ModelBaseURL: env("STT_MODEL_BASE_URL", defaultModelBaseURL),
+		Device:       strings.ToUpper(env("STT_DEVICE", "GPU")),
+		Bind:         env("STT_BIND", "127.0.0.1"),
+		Port:         env("STT_PORT", "8788"),
+		Prompt:       env("STT_PROMPT", defaultPrompt),
+		LockPath:     env("STT_LOCK", "/tmp/stt-gpu-server.lock"),
+		FFmpeg:       env("STT_FFMPEG", "ffmpeg"),
+		SilkDecoder:  env("STT_SILK_DECODER", "silk_v3_decoder"),
+		LogLevel:     strings.ToLower(env("STT_LOG", "info")),
 	}
 	c.LogFile = env("STT_LOG_FILE", filepath.Join(c.DataDir, "logs", "stt.log"))
 	c.DefaultGroups = splitList(os.Getenv("STT_DEFAULT_GROUPS"))
+	c.ModelSHA256 = strings.ToLower(strings.TrimSpace(env("STT_MODEL_SHA256", "")))
 
 	var err error
+	if c.ModelAutoDownload, err = envBool("STT_MODEL_AUTO_DOWNLOAD", true); err != nil {
+		return nil, err
+	}
+	if c.ModelSHA256 != "" && !isSHA256Hex(c.ModelSHA256) {
+		return nil, fmt.Errorf("config: STT_MODEL_SHA256 必须是 64 位十六进制摘要")
+	}
+	if c.ModelAutoDownload && c.ModelDir == "" {
+		if !isHTTPURL(c.ModelDownloadURL(c.Model)) {
+			return nil, fmt.Errorf("config: 模型自动下载地址不是 http(s) 链接: %q",
+				c.ModelDownloadURL(c.Model))
+		}
+	}
 	if c.DictCache, err = envInt("STT_DICT_CACHE", 64); err != nil {
 		return nil, err
 	}
@@ -145,6 +171,19 @@ func (c *Config) DictDir() string { return filepath.Join(c.DataDir, dictSubdir) 
 // LegacyDictPath 是 v1 单文件词典的位置，存在时启动会自动迁移。
 func (c *Config) LegacyDictPath() string {
 	return filepath.Join(c.DictDir(), "stt-dict.json")
+}
+
+// ModelDownloadURL 返回模型下载地址：STT_MODEL_URL 优先，否则用
+// STT_MODEL_BASE_URL 拼文件名（name 可以是文件名或路径，只取 basename）。
+func (c *Config) ModelDownloadURL(name string) string {
+	if c.ModelURL != "" {
+		return c.ModelURL
+	}
+	base := strings.TrimRight(c.ModelBaseURL, "/")
+	if base == "" {
+		return ""
+	}
+	return base + "/" + url.PathEscape(filepath.Base(name))
 }
 
 // ResolveModelPath 按以下优先级解析模型文件：
@@ -279,4 +318,39 @@ func splitList(raw string) []string {
 		}
 	}
 	return out
+}
+
+// envBool 解析布尔开关：1/0、true/false、yes/no、on/off（大小写不敏感）。
+func envBool(key string, def bool) (bool, error) {
+	v, ok := os.LookupEnv(key)
+	if !ok || v == "" {
+		return def, nil
+	}
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes", "on", "y":
+		return true, nil
+	case "0", "false", "no", "off", "n":
+		return false, nil
+	}
+	return def, fmt.Errorf("config: %s 必须是布尔值(1/0, true/false): %q", key, v)
+}
+
+func isSHA256Hex(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for _, r := range s {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func isHTTPURL(s string) bool {
+	u, err := url.Parse(s)
+	if err != nil {
+		return false
+	}
+	return (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
 }

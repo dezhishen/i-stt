@@ -112,9 +112,12 @@ jobs:
           set +e
           mkdir -p /tmp/stt-data/models
           printf 'ggml\x01\x00\x00\x00' > /tmp/stt-data/models/ggml-small.bin
-          STT_DATA_DIR=/tmp/stt-data STT_DEVICE=GPU STT_PORT=18788 timeout 10 ./bin/stt > /tmp/smoke.log 2>&1
+          # 不开自动下载：这里只验证"设备/模型不对就显式失败"，不该在 CI 里拉几百 MB
+          STT_MODEL_AUTO_DOWNLOAD=0 \
+            STT_DATA_DIR=/tmp/stt-data STT_DEVICE=GPU STT_PORT=18788 timeout 10 ./bin/stt > /tmp/smoke.log 2>&1
           gpu_code=$?
-          STT_DATA_DIR=/tmp/stt-data STT_DEVICE=CPU STT_PORT=18788 timeout 10 ./bin/stt > /tmp/smoke-cpu.log 2>&1
+          STT_MODEL_AUTO_DOWNLOAD=0 \
+            STT_DATA_DIR=/tmp/stt-data STT_DEVICE=CPU STT_PORT=18788 timeout 10 ./bin/stt > /tmp/smoke-cpu.log 2>&1
           cpu_code=$?
           set -e
 
