@@ -41,6 +41,9 @@ type Options struct {
 	Decoder    Decoder
 	BasePrompt string
 	Version    string
+	// Commit / Built 是构建信息，跟 Version 一起回给 /health，方便定位“这个镜像到底是哪个提交”。
+	Commit string
+	Built  string
 	// DefaultGroups 是请求没带 groups 时使用的分组（STT_DEFAULT_GROUPS）。
 	DefaultGroups []string
 	// MaxUpload 是内联上传音频（audio 字段）的上限，0 用 defaultMaxUpload。
@@ -55,6 +58,8 @@ type Server struct {
 	decoder    Decoder
 	basePrompt string
 	version    string
+	commit     string
+	built      string
 	defaults   []string
 	maxUpload  int64
 	log        *slog.Logger
@@ -73,6 +78,8 @@ func New(opts Options) *Server {
 		decoder:    opts.Decoder,
 		basePrompt: opts.BasePrompt,
 		version:    opts.Version,
+		commit:     opts.Commit,
+		built:      opts.Built,
 		defaults:   opts.DefaultGroups,
 		maxUpload:  opts.MaxUpload,
 		log:        log.With("component", "http"),
@@ -106,6 +113,8 @@ type healthResponse struct {
 	Device  string `json:"device"`
 	Model   string `json:"model"`
 	Version string `json:"version,omitempty"`
+	Commit  string `json:"commit,omitempty"`
+	Built   string `json:"built,omitempty"`
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
@@ -115,6 +124,8 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		Device:  info.Device,
 		Model:   info.Model,
 		Version: s.version,
+		Commit:  s.commit,
+		Built:   s.built,
 	})
 }
 

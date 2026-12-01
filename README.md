@@ -135,7 +135,7 @@ make cli && sudo make install-cli     # 或 go install .../sdk/go/cmd/sttctl@lat
 # 或直接下载 release 里的 sttctl-<os>-<arch>
 
 sttctl health
-# ok=true device=GPU version=v1.0.0
+# ok=true device=GPU version=v0.0.4 commit=1216ec1
 # model=/data/models/ggml-small.bin
 
 sttctl transcribe /data/test.wav --group home

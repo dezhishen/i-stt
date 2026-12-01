@@ -274,8 +274,17 @@ func cmdVersion(args []string) (int, error) {
 		}
 		payload["server_version"] = h.Version
 		payload["server_device"] = h.Device
+		payload["server_commit"] = h.Commit
+		payload["server_built"] = h.Built
 		if !c.jsonOut {
-			fmt.Printf("服务端 %s (device=%s)\n", orDash(h.Version), h.Device)
+			fmt.Printf("服务端 %s (device=%s)", orDash(h.Version), h.Device)
+			if h.Commit != "" && h.Commit != "none" {
+				fmt.Printf(" commit=%s", h.Commit)
+			}
+			if h.Built != "" && h.Built != "unknown" {
+				fmt.Printf(" built=%s", h.Built)
+			}
+			fmt.Println()
 		}
 	}
 

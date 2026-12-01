@@ -28,8 +28,12 @@ import (
 	"github.com/dezhishen/i-stt/internal/model"
 )
 
-// version 由 -ldflags "-X main.version=..." 注入。
-var version = "dev"
+// 构建信息由 -ldflags "-X main.version=... -X main.commit=... -X main.built=..." 注入。
+var (
+	version = "dev"
+	commit  = "none"
+	built   = "unknown"
+)
 
 func main() {
 	if err := run(); err != nil {
@@ -65,7 +69,7 @@ func run() (err error) {
 		}
 	}()
 
-	log.Info("启动 stt 服务", "version", version,
+	log.Info("启动 stt 服务", "version", version, "commit", commit, "built", built,
 		"device", cfg.Device, "bind", cfg.DialAddress(), "threads", cfg.Threads,
 		"data_dir", cfg.DataDir, "log_file", logFile)
 
@@ -148,6 +152,8 @@ func run() (err error) {
 		Decoder:       decoder,
 		BasePrompt:    cfg.Prompt,
 		Version:       version,
+		Commit:        commit,
+		Built:         built,
 		DefaultGroups: cfg.DefaultGroups,
 		MaxUpload:     cfg.MaxUpload,
 		Log:           log,

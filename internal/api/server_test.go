@@ -94,7 +94,8 @@ func newHarness(t *testing.T) *harness {
 	engine := dict.New(dict.Options{Dir: dir, LegacyPath: path})
 
 	return &harness{
-		srv:   New(Options{Dict: engine, ASR: fk, Decoder: dec, BasePrompt: "基础提示词。", Version: "v9.9.9", Log: nil}),
+		srv: New(Options{Dict: engine, ASR: fk, Decoder: dec, BasePrompt: "基础提示词。", Version: "v9.9.9",
+			Commit: "abc1234", Built: "2026-01-02T03:04:05Z", Log: nil}),
 		asr:   fk,
 		dict:  engine,
 		audio: dec,
@@ -137,6 +138,9 @@ func TestHealth(t *testing.T) {
 	}
 	if got.Version != "v9.9.9" {
 		t.Fatalf("version = %q，期望回显构建版本", got.Version)
+	}
+	if got.Commit != "abc1234" || got.Built != "2026-01-02T03:04:05Z" {
+		t.Fatalf("commit/built 没有回显: %+v", got)
 	}
 }
 

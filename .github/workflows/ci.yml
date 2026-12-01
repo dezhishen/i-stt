@@ -105,7 +105,12 @@ jobs:
         run: ./scripts/build-whisper.sh
 
       - name: 编译服务（生产构建）
-        run: CGO_ENABLED=1 go build -tags whispercpp -trimpath -o bin/stt ./cmd/stt
+        run: |
+          CGO_ENABLED=1 go build -tags whispercpp -trimpath \
+            -ldflags "-X main.version=ci-$(echo "${GITHUB_SHA}" | cut -c1-7) \
+                       -X main.commit=$(echo "${GITHUB_SHA}" | cut -c1-7) \
+                       -X main.built=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            -o bin/stt ./cmd/stt
 
       - name: 冒烟检查（模型无效 / 无 GPU 时必须显式失败，不得崩溃）
         run: |

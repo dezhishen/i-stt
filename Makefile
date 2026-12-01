@@ -29,7 +29,7 @@ deps: whisper
 build:
 	mkdir -p bin
 	CGO_ENABLED=1 go build -tags "$(TAGS)" -trimpath \
-		-ldflags "-s -w -X main.version=$(VERSION)" \
+		-ldflags "-s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.built=$(DATE)" \
 		-o $(BIN) ./cmd/stt
 	@echo "==> $(BIN) 构建完成"
 

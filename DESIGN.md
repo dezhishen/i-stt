@@ -91,14 +91,18 @@ Vulkan 不需要 kernel 编译缓存，因此不设 `/cache` 卷。
   "ok": true,
   "device": "GPU",
   "model": "/data/models/ggml-small.bin",
-  "version": "v1.0.0"
+  "version": "v0.0.4",
+  "commit": "1216ec1",
+  "built": "2026-12-01T05:56:00Z"
 }
 ```
 
 用途：容器健康检查、客户端探活、版本核对。必须反映 **模型已加载完成**，不是进程起来了就算；
 `ok: true` 只在推理后端初始化成功后才可能返回。
 
-`version` 是服务端构建版本（`-X main.version=` 注入），供 `sttctl version` 比对（§9.2）。
+`version` / `commit` / `built` 都是构建时 `-X` 注入（`main.version` / `main.commit` / `main.built`），供 `sttctl version` 比对（§9.2）。官方镜像由 CI 传入 tag 名与提交短哈希；直接 `docker build` 时退化为 `dev` / `none` / `unknown`。
+
+**不允许再把版本写死成镜像名**：0.0.3 及之前的 Dockerfile 里是 `-X main.version=docker`，导致 `/health` 永远只回 `docker`，`sttctl` 根本没法比较版本。
 
 ### 4.3 `POST /transcribe`
 

@@ -182,9 +182,21 @@ func cmdHealth(args []string) (int, error) {
 	if c.jsonOut {
 		return 0, printJSON(h)
 	}
-	fmt.Printf("ok=%v device=%s version=%s\n", h.OK, h.Device, orDash(h.Version))
+	fmt.Println(healthLine(h))
 	fmt.Printf("model=%s\n", h.Model)
 	return 0, nil
+}
+
+// healthLine 拼一行摘要；commit/built 老服务端没有，不硬打空值。
+func healthLine(h *stt.Health) string {
+	line := fmt.Sprintf("ok=%v device=%s version=%s", h.OK, h.Device, orDash(h.Version))
+	if h.Commit != "" && h.Commit != "none" {
+		line += " commit=" + h.Commit
+	}
+	if h.Built != "" && h.Built != "unknown" {
+		line += " built=" + h.Built
+	}
+	return line
 }
 
 // ---------------------------------------------------------------- transcribe

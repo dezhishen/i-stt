@@ -87,6 +87,9 @@ type Health struct {
 	Device  string `json:"device"`
 	Model   string `json:"model"`
 	Version string `json:"version,omitempty"`
+	// Commit / Built 是服务端构建信息（老版本服务可能没有）。
+	Commit string `json:"commit,omitempty"`
+	Built  string `json:"built,omitempty"`
 }
 
 // DictPair 是一条确定性替换规则。

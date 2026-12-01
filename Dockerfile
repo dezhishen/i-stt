@@ -23,12 +23,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 ENV GOTOOLCHAIN=local
+# 版本信息由 CI 注入；直接 docker build 时退化到 dev/none。
+# 之前写死 main.version=docker，导致 /health 永远只回 "docker"。
+ARG VERSION=dev
+ARG COMMIT=none
+ARG BUILT=unknown
 COPY --from=whisper-build /src/third_party ./third_party
 COPY go.mod ./
 COPY cmd ./cmd
 COPY internal ./internal
 RUN CGO_ENABLED=1 go build -tags whispercpp -trimpath \
-      -ldflags "-s -w -X main.version=docker" \
+      -ldflags "-s -w -X main.version=${VERSION} -X main.commit=${COMMIT} -X main.built=${BUILT}" \
       -o /out/stt ./cmd/stt \
  && ldd /out/stt
 
