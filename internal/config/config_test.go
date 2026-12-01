@@ -294,6 +294,9 @@ func TestNoSpeechThold(t *testing.T) {
 	if c.NoSpeechThold != 0.6 {
 		t.Fatalf("默认应该是 whisper 的 0.6，得到 %v", c.NoSpeechThold)
 	}
+	if c.MinSpeechSeconds != 1.2 {
+		t.Fatalf("MinSpeechSeconds 默认应为 1.2，得到 %v", c.MinSpeechSeconds)
+	}
 
 	t.Setenv("STT_NO_SPEECH_THOLD", "1")
 	if c, err = Load(); err != nil || c.NoSpeechThold != 1 {

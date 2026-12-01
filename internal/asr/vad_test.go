@@ -67,3 +67,46 @@ func TestStats(t *testing.T) {
 		t.Fatalf("speech ratio = %v，期望约 0.5", st.Ratio)
 	}
 }
+
+func TestRepeatToMin(t *testing.T) {
+	const sr = 16000
+	short := make([]float32, sr/2) // 0.5s
+	for i := range short {
+		short[i] = 0.2
+	}
+
+	t.Run("太短就重复到目标时长", func(t *testing.T) {
+		got, copies := RepeatToMin(short, 1.2, sr, 3)
+		if copies != 3 { // ceil(1.2/0.5)=3
+			t.Fatalf("copies = %d，期望 3", copies)
+		}
+		if d := float64(len(got)) / sr; d < 1.2 {
+			t.Fatalf("拼接后 %.2fs，期望 ≥1.2s", d)
+		}
+	})
+
+	t.Run("够长就不动", func(t *testing.T) {
+		long := make([]float32, 2*sr)
+		got, copies := RepeatToMin(long, 1.2, sr, 3)
+		if copies != 1 || len(got) != len(long) {
+			t.Fatalf("不该重复: copies=%d len=%d", copies, len(got))
+		}
+	})
+
+	t.Run("关闭时不重复", func(t *testing.T) {
+		if _, copies := RepeatToMin(short, 0, sr, 3); copies != 1 {
+			t.Fatal("minDur=0 时不该重复")
+		}
+	})
+
+	t.Run("份数有上限", func(t *testing.T) {
+		tiny := make([]float32, sr/20) // 0.05s，理论上需要 24 份
+		got, copies := RepeatToMin(tiny, 1.2, sr, 3)
+		if copies != 3 {
+			t.Fatalf("copies = %d，期望被限制到 3", copies)
+		}
+		if len(got) == 0 {
+			t.Fatal("结果不应为空")
+		}
+	})
+}

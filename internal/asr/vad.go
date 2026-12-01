@@ -102,3 +102,39 @@ func TrimSilence(samples []float32) []float32 {
 	}
 	return samples[start : end+1]
 }
+
+// repeatGap 是拼接副本之间插入的静音（20ms），避免波形接缝产生咔哒声。
+const repeatGap = 320
+
+// RepeatToMin 把过短的音频重复拼接到至少 minDur 秒（最多 maxCopies 份）。
+//
+// 为什么这么做：whisper 的 no_speech 判定是在"整窗都是短语音"时最容易误杀，
+// 放宽阈值等于允许它对真静音也编出文本（没有底线）；把同一段语音重复几遍
+// 是保内容不失真的做法——输出会是 N 份同样的文本，由 CollapseRepeats 折叠回一份。
+//
+// 返回拼接后的样本与实际份数（1 表示没动）。
+func RepeatToMin(samples []float32, minDur float64, sampleRate, maxCopies int) ([]float32, int) {
+	if len(samples) == 0 || minDur <= 0 || sampleRate <= 0 || maxCopies < 2 {
+		return samples, 1
+	}
+	dur := float64(len(samples)) / float64(sampleRate)
+	if dur >= minDur {
+		return samples, 1
+	}
+	copies := int(math.Ceil(minDur / dur))
+	if copies > maxCopies {
+		copies = maxCopies
+	}
+	if copies < 2 {
+		return samples, 1
+	}
+	gap := make([]float32, repeatGap)
+	out := make([]float32, 0, len(samples)*copies+len(gap)*(copies-1))
+	for i := 0; i < copies; i++ {
+		if i > 0 {
+			out = append(out, gap...)
+		}
+		out = append(out, samples...)
+	}
+	return out, copies
+}

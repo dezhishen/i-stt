@@ -115,6 +115,6 @@ func isPunctOnly(s string) bool {
 	return true
 }
 
-// forcedNoSpeechThold 是"确认有语音却没出字"时使用的 no_speech 阈值：
-// 放宽到接近 1 基本等价于"不要因为像静音就整段丢弃"。
-const forcedNoSpeechThold = 0.95
+// maxRepeatCopies 是短音频重复拼接的份数上限：3 份够把 0.4s 拉到 1.2s，
+// 再多只是浪费解码时间。
+const maxRepeatCopies = 3

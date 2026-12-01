@@ -127,7 +127,9 @@ type Backend struct {
 	retryTemp float64
 	// noSpeechThold 是 whisper 判"没人说话"的阈值（默认 0.6，越大越不容易丢段）。
 	noSpeechThold float64
-	log           *slog.Logger
+	// minSpeechDur 是重复拼接的目标时长（秒），<=0 关闭。
+	minSpeechDur float64
+	log          *slog.Logger
 
 	mu     sync.Mutex
 	closed bool
@@ -242,11 +244,24 @@ func (b *Backend) Transcribe(ctx context.Context, samples []float32, opts asr.Op
 	if len(trimmed) == 0 {
 		return "", nil
 	}
-	dur := float64(len(trimmed)) / float64(audio.TargetRate)
+	// 有效语音太短时重复拼接：whisper 会把"整窗都是短语音"判成 no_speech 整段丢弃。
+	// 放宽阈值等于允许它对真静音编文本（没有底线），重复同一段则是保内容的做法：
+	// 输出会是 N 份同样的文本，下面由 CollapseRepeats 压回一份。
+	pcm, copies := trimmed, 1
+	if stats.Ratio >= minSpeechRatio {
+		pcm, copies = asr.RepeatToMin(trimmed, b.minSpeechDur, audio.TargetRate, maxRepeatCopies)
+	}
+	if copies > 1 {
+		b.logDebug("有效语音偏短，重复拼接后再识别",
+			"from", fmt.Sprintf("%.2f", stats.Duration),
+			"to", fmt.Sprintf("%.2f", float64(len(pcm))/float64(audio.TargetRate)),
+			"copies", copies)
+	}
+	dur := float64(len(pcm)) / float64(audio.TargetRate)
 	// 每段的 token 上限：正常情况下够用，循环时能把"438 步、1047 字"截住。
 	maxTokens := 32 + int(dur*16)
 
-	text, err := b.runFull(trimmed, opts, 0.0, maxTokens, b.noSpeechThold)
+	text, err := b.runFull(pcm, opts, 0.0, maxTokens, b.noSpeechThold)
 	if err != nil {
 		return "", err
 	}
@@ -257,11 +272,11 @@ func (b *Backend) Transcribe(ctx context.Context, samples []float32, opts asr.Op
 	// 重复循环：用一次更高的 temperature 重解，跳出循环。
 	// whisper 自带的温度回退也能做到，但它的代价不受控（5 候选 × 多次重试），
 	// 这里只在"确实循环了"的时候付一次钱。
-	if b.retryTemp > 0 && LooksLooped(text, dur) {
+	if copies == 1 && b.retryTemp > 0 && LooksLooped(text, dur) {
 		b.logDebug("检测到重复循环，升温重解",
 			"temp", b.retryTemp, "chars", len([]rune(text)),
 			"speech_ratio", fmt.Sprintf("%.2f", stats.Ratio))
-		if retry, rerr := b.runFull(trimmed, opts, b.retryTemp, maxTokens, b.noSpeechThold); rerr == nil {
+		if retry, rerr := b.runFull(pcm, opts, b.retryTemp, maxTokens, b.noSpeechThold); rerr == nil {
 			// 只在重解确实更干净时采纳
 			if len([]rune(retry)) < len([]rune(text)) {
 				text = retry
@@ -277,25 +292,14 @@ func (b *Backend) Transcribe(ctx context.Context, samples []float32, opts asr.Op
 		}
 	}
 
-	// 空结果但音频里明显有人声：whisper 会把这种"短而弱"的整段判成 no_speech 直接丢弃
-	// （is_no_speech = no_speech_prob > thold && avg_logprob < logprob_thold）。
-	// 服务端唯一能做的补救就是把 no_speech_thold 放宽，强制它出字——
-	// 补静音或把同一段拼两遍都没用：前者让 no_speech_prob 更高，后者只会让它复读。
-	if strings.TrimSpace(text) == "" && stats.Ratio >= minSpeechRatio {
-		forced := b.noSpeechThold
-		if forced < forcedNoSpeechThold {
-			forced = forcedNoSpeechThold
-		}
-		b.logDebug("有语音但输出为空，放宽 no_speech 重解", "no_speech_thold", forced)
-		if retry, rerr := b.runFull(trimmed, opts, 0, maxTokens, forced); rerr == nil {
-			text = strings.TrimSpace(retry)
-		}
-	}
+	// 还是空：不靠放宽 no_speech 去"逼"出文本（那等于允许它对真静音编内容），
+	// 只把事实写进日志，让调用方知道是"没听清"而不是"没说话"。
 	if strings.TrimSpace(text) == "" && stats.Ratio >= minSpeechRatio {
 		b.logWarn("音频有语音但模型没有输出",
 			"dur", fmt.Sprintf("%.2f", stats.Duration),
+			"copies", copies,
 			"speech_ratio", fmt.Sprintf("%.2f", stats.Ratio),
-			"hint", "有效语音太短（<1s）时 whisper 会判 no_speech；换更长的音频或更大的模型")
+			"hint", "有效语音太短时 whisper 会判 no_speech；可调 STT_MIN_SPEECH_SECONDS 或换更大模型")
 	}
 	return text, nil
 }

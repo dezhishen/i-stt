@@ -27,6 +27,8 @@ type Config struct {
 	RetryTemperature float64
 	// NoSpeechThold 是 whisper 判"没人说话"的阈值，默认 0.6。
 	NoSpeechThold float64
+	// MinSpeechSeconds 是重复拼接的目标时长（秒）；<=0 关闭重复。
+	MinSpeechSeconds float64
 	// Debug 为 true 时把 whisper 日志接进 slog，并在每次转写后打印
 	// whisper 自己的耗时拆解（t_encode / t_decode）。
 	Debug bool
