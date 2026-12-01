@@ -1,4 +1,4 @@
-# STT 语音转写服务 — 设计文档
+# i-stt — 语音转写服务设计文档
 
 > 版本：v2.0（2026-11-30）
 > 目标读者：实现 / 维护该服务的工程师、AI 助手
@@ -349,7 +349,7 @@ docker run -d --name stt --restart=always \
   --device /dev/dri \
   --group-add "$(stat -c '%g' /dev/dri/render* | head -n1)" \
   -v ./models:/models -v ./dict:/dict \
-  -p 127.0.0.1:8788:8788 stt:latest
+  -p 127.0.0.1:8788:8788 i-stt:latest
 ```
 
 - 容器内以 root 运行即可

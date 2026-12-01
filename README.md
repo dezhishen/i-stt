@@ -1,4 +1,4 @@
-# stt-service
+# i-stt
 
 [![CI](https://github.com/dezhishen/i-stt/actions/workflows/ci.yml/badge.svg)](https://github.com/dezhishen/i-stt/actions/workflows/ci.yml)
 [![Docker](https://github.com/dezhishen/i-stt/actions/workflows/docker.yml/badge.svg)](https://github.com/dezhishen/i-stt/actions/workflows/docker.yml)
@@ -83,16 +83,16 @@ export STT_DICT=$PWD/dict/stt-dict.json
 Docker（单一镜像，设备用 `STT_DEVICE` 切换）：
 
 ```bash
-docker build -t stt:latest .
-docker run -d --name stt --restart=always \
+docker build -t i-stt:latest .
+docker run -d --name i-stt --restart=always \
   --device /dev/dri \
   --group-add "$(stat -c '%g' /dev/dri/render* | head -n1)" \
   -v "$PWD/models:/models" -v "$PWD/dict:/dict" \
-  -p 127.0.0.1:8788:8788 stt:latest
+  -p 127.0.0.1:8788:8788 i-stt:latest
 
 # 无核显机器
-docker run -d --name stt -e STT_DEVICE=CPU -v "$PWD/models:/models" \
-  -v "$PWD/dict:/dict" -p 127.0.0.1:8788:8788 stt:latest
+docker run -d --name i-stt -e STT_DEVICE=CPU -v "$PWD/models:/models" \
+  -v "$PWD/dict:/dict" -p 127.0.0.1:8788:8788 i-stt:latest
 ```
 
 镜像只有在打 tag 时才发布带版本号的名字，`main` 分支只有滚动的 `dev`：

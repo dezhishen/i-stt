@@ -69,7 +69,7 @@ run: build
 	STT_BIND=127.0.0.1 STT_PORT=8788 ./$(BIN)
 
 docker:
-	docker build -t stt:latest .
+	docker build -t i-stt:latest .
 
 clean:
 	rm -rf bin
