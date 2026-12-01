@@ -52,15 +52,18 @@ magic_ok() {
   [ -f "$f" ] || return 1
   local m
   m="$(head -c 4 "$f" | od -An -tx1 | tr -d ' \n')"
+  # 字节序陷阱：whisper.cpp 的转换成脚本写 struct.pack("i", 0x67676d6c)，
+  # little-endian 落盘后头部是 6c6d6767（"lmgg"），不是 67676d6c（"ggml"）。
+  # 两种顺序都接受；GGUF 是 memcpy("GGUF")，落盘就是 47475546。
   case "$m" in
-    67676d6c|67676d66|67676a74|47475546) return 0 ;;
+    67676d6c|6c6d6767|67676d66|666d6767|67676a74|746a6767|47475546|46554747) return 0 ;;
     *) return 1 ;;
   esac
 }
 
 verify() {
   local f="$1"
-  magic_ok "$f" || { echo "!! $f 不是合法的 ggml/gguf 模型（magic 不匹配）" >&2; return 1; }
+  magic_ok "$f" || { echo "!! $f 不是合法的 ggml/gguf 模型（magic=$(head -c 4 "$f" | od -An -tx1 | tr -d ' \n')）" >&2; return 1; }
   if [ -n "$SHA256" ]; then
     local got
     got="$(sha256sum "$f" | cut -d' ' -f1)"

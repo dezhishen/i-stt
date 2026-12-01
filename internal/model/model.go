@@ -18,6 +18,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -76,8 +77,8 @@ func Validate(path, wantSHA256 string, minBytes int64) error {
 		return fmt.Errorf("%w: %s 读不出 magic: %v", ErrNotModel, path, err)
 	}
 	if !magicOK(head[:]) {
-		return fmt.Errorf("%w: %s 的 magic 是 %q，期望 ggml/ggmf/ggjt/GGUF",
-			ErrNotModel, path, string(head[:]))
+		return fmt.Errorf("%w: %s 的 magic 是 % x，期望 ggml/GGUF（两种字节序均可）",
+			ErrNotModel, path, head[:])
 	}
 
 	if wantSHA256 != "" {
@@ -142,11 +143,12 @@ func download(ctx context.Context, s Spec) (int64, error) {
 	}
 	resp, err := newClient().Do(req)
 	if err != nil {
-		return 0, fmt.Errorf("model: 下载失败 %s: %w", s.URL, err)
+		// err 里嵌的是重定向后的签名 URL（几百字符），只报原始地址与真正原因
+		return 0, fmt.Errorf("model: 下载失败 %s: %v", trimURL(s.URL), unwrapFetchErr(err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return 0, fmt.Errorf("model: 下载失败 %s: HTTP %d", s.URL, resp.StatusCode)
+		return 0, fmt.Errorf("model: 下载失败 %s: HTTP %d", trimURL(s.URL), resp.StatusCode)
 	}
 
 	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
@@ -173,11 +175,11 @@ func download(ctx context.Context, s Spec) (int64, error) {
 	}
 	n, err := io.Copy(f, src)
 	if err != nil {
-		return 0, fmt.Errorf("model: 下载中断 %s（已写入 %s）: %w", s.URL, HumanBytes(n), err)
+		return 0, fmt.Errorf("model: 下载中断 %s（已写入 %s）: %v", trimURL(s.URL), HumanBytes(n), unwrapFetchErr(err))
 	}
 	if resp.ContentLength > 0 && n != resp.ContentLength {
 		return 0, fmt.Errorf("model: 下载不完整 %s：收到 %s，预期 %s",
-			s.URL, HumanBytes(n), HumanBytes(resp.ContentLength))
+			trimURL(s.URL), HumanBytes(n), HumanBytes(resp.ContentLength))
 	}
 	if err := f.Sync(); err != nil {
 		return 0, fmt.Errorf("model: 落盘失败 %s: %w", tmp, err)
@@ -259,9 +261,21 @@ func magicOK(b []byte) bool {
 	if len(b) < 4 {
 		return false
 	}
-	switch string(b[:4]) {
-	case "ggml", "ggmf", "ggjt", "GGUF":
-		return true
+	// 字节序陷阱：whisper.cpp 的转换脚本写的是 struct.pack("i", 0x67676d6c)，
+	// little-endian 落盘后真实文件头是 "lmgg"，不是 "ggml"。
+	// GGUF 则是 memcpy("GGUF")，落盘就是 "GGUF"。两种顺序都接受，
+	// 不把官方模型误判成非法文件；四个字节的 magic 误判概率可忽略。
+	var head [4]byte
+	copy(head[:], b[:4])
+	for _, m := range [][4]byte{
+		{'g', 'g', 'm', 'l'}, {'l', 'm', 'g', 'g'},
+		{'g', 'g', 'm', 'f'}, {'f', 'm', 'g', 'g'},
+		{'g', 'g', 'j', 't'}, {'t', 'j', 'g', 'g'},
+		{'G', 'G', 'U', 'F'}, {'F', 'U', 'G', 'G'},
+	} {
+		if head == m {
+			return true
+		}
 	}
 	return false
 }
@@ -281,6 +295,27 @@ func logf(l *slog.Logger, level slog.Level, msg string, args ...any) {
 	if l != nil {
 		l.Log(context.Background(), level, msg, args...)
 	}
+}
+
+// unwrapFetchErr 去掉 *url.Error 里那段（被重定向后的、带签名的）URL。
+func unwrapFetchErr(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return ue.Err
+	}
+	return err
+}
+
+// trimURL 只保留 scheme://host/path，丢掉 query/fragment。
+func trimURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return raw
+	}
+	u.RawQuery = ""
+	u.Fragment = ""
+	u.User = nil
+	return u.String()
 }
 
 // HumanBytes 把字节数格式化成给人看的字符串。

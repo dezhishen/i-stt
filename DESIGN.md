@@ -418,8 +418,13 @@ slog(TextHandler) -> io.MultiWriter(os.Stdout, rotatingFileWriter)
 
 - 所有容器共用同一个 `/data` 卷
 - 下载脚本幂等：目标存在且（给了 sha256 时）校验通过 → 跳过
-- 没给校验值时至少检查文件头 magic（`ggml` / `ggmf` / `ggjt` / `GGUF`），不能只看"文件存在"
+- 没给校验值时至少检查文件头 magic（`ggml`↔`lmgg` / `ggmf` / `ggjt` / `GGUF`），不能只看"文件存在"
 - 先下到 `.part`，校验通过后再 rename，避免半截文件被当成已完成
+
+> **magic 的字节序坑**：whisper.cpp 的转换脚本写的是 `struct.pack("i", 0x67676d6c)`，
+> little-endian 落盘后真实文件头是 `6c 6d 67 67`（`lmgg`），**不是** `ggml`；
+> `GGUF` 才是字面量。校验必须两种顺序都接受，否则官方模型会被判成非法文件
+> （v0.0.1 踩过：`magic 是 "lmgg"` 被拒，随后又被强制重下）。
 
 ### 7.2.1 启动时自动下载
 

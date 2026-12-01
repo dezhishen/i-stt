@@ -38,6 +38,9 @@ func TestValidate(t *testing.T) {
 	}{
 		{"ggml", write("a.bin", fakeModel(2048)), false},
 		{"gguf", write("b.bin", append([]byte("GGUF"), make([]byte, 2044)...)), false},
+		// 真实 whisper.cpp 模型：struct.pack("i", 0x67676d6c) 落盘就是 "lmgg"
+		{"lmgg(真实字节序)", write("e.bin", append([]byte("lmgg"), make([]byte, 2044)...)), false},
+		{"ggjt", write("f.bin", append([]byte("ggjt"), make([]byte, 2044)...)), false},
 		{"短文件", write("c.bin", []byte("ggml")), true},
 		{"非模型", write("d.bin", append([]byte("<htm"), make([]byte, 4096)...)), true},
 		{"目录", dir, true},
@@ -234,6 +237,50 @@ func TestHumanBytes(t *testing.T) {
 	for in, want := range cases {
 		if got := HumanBytes(in); got != want {
 			t.Fatalf("HumanBytes(%d) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestTrimURL(t *testing.T) {
+	got := trimURL("https://us.aws.cdn.hf.co/x/y?Expires=1&Signature=abc#frag")
+	if want := "https://us.aws.cdn.hf.co/x/y"; got != want {
+		t.Fatalf("trimURL = %q, want %q", got, want)
+	}
+	if in := "://bad"; trimURL(in) != in {
+		t.Fatal("解析失败的字符串原样返回")
+	}
+}
+
+// 下载失败的报错不能把重定向后的签名 URL 整段吐出来。
+func TestEnsureErrorHidesQuery(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "ggml-small.bin")
+	_, err := Ensure(context.Background(), Spec{
+		Path:     target,
+		URL:      "http://127.0.0.1:1/x.bin?Signature=deadbeef",
+		MinBytes: 1024,
+	})
+	if err == nil {
+		t.Fatal("连不上时应该报错")
+	}
+	if strings.Contains(err.Error(), "Signature") {
+		t.Fatalf("错误里不应带 query: %v", err)
+	}
+	if !strings.Contains(err.Error(), "http://127.0.0.1:1/x.bin") {
+		t.Fatalf("错误里应该保留原始地址: %v", err)
+	}
+}
+
+func TestMagicOK(t *testing.T) {
+	for _, ok := range [][]byte{
+		[]byte("lmgg"), []byte("ggml"), []byte("GGUF"), []byte("ggjt"),
+	} {
+		if !magicOK(ok) {
+			t.Fatalf("%q 应该被接受", ok)
+		}
+	}
+	for _, bad := range [][]byte{[]byte("<htm"), []byte("PK\x03\x04"), []byte("ggm")} {
+		if magicOK(bad) {
+			t.Fatalf("%q 不该被接受", bad)
 		}
 	}
 }
