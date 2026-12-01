@@ -25,6 +25,8 @@ type Config struct {
 	BestOf int
 	// RetryTemperature 是检测到重复循环后的重解温度；<=0 关闭。
 	RetryTemperature float64
+	// NoSpeechThold 是 whisper 判"没人说话"的阈值，默认 0.6。
+	NoSpeechThold float64
 	// Debug 为 true 时把 whisper 日志接进 slog，并在每次转写后打印
 	// whisper 自己的耗时拆解（t_encode / t_decode）。
 	Debug bool

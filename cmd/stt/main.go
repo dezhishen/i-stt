@@ -130,6 +130,7 @@ func run() (err error) {
 		TemperatureInc:   cfg.TemperatureInc,
 		BestOf:           cfg.BestOf,
 		RetryTemperature: cfg.RetryTemperature,
+		NoSpeechThold:    cfg.NoSpeechThold,
 	})
 	if err != nil {
 		return err

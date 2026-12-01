@@ -51,6 +51,9 @@ type Config struct {
 	// RetryTemperature 是重复循环时的重解温度（STT_RETRY_TEMPERATURE），
 	// 默认 0.3；<=0 关闭重解。
 	RetryTemperature float64
+	// NoSpeechThold 是 whisper 判"没人说话"的阈值（STT_NO_SPEECH_THOLD），默认 0.6；
+	// 调大可以避免短语音被整段丢弃。
+	NoSpeechThold float64
 
 	// HTTP
 	Bind string // STT_BIND
@@ -163,6 +166,12 @@ func Load() (*Config, error) {
 	}
 	if c.RetryTemperature < 0 {
 		return nil, fmt.Errorf("config: STT_RETRY_TEMPERATURE 不能为负: %v", c.RetryTemperature)
+	}
+	if c.NoSpeechThold, err = envFloat("STT_NO_SPEECH_THOLD", 0.6); err != nil {
+		return nil, err
+	}
+	if c.NoSpeechThold < 0 || c.NoSpeechThold > 1 {
+		return nil, fmt.Errorf("config: STT_NO_SPEECH_THOLD 必须在 0~1 之间: %v", c.NoSpeechThold)
 	}
 	if c.SilkRate, err = envInt("STT_SILK_RATE", 24000); err != nil {
 		return nil, err

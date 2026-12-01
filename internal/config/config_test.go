@@ -284,3 +284,24 @@ func TestDecodeKnobsDefaults(t *testing.T) {
 		t.Fatal("STT_BEST_OF=0 应该报错")
 	}
 }
+
+func TestNoSpeechThold(t *testing.T) {
+	t.Setenv("STT_NO_SPEECH_THOLD", "")
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.NoSpeechThold != 0.6 {
+		t.Fatalf("默认应该是 whisper 的 0.6，得到 %v", c.NoSpeechThold)
+	}
+
+	t.Setenv("STT_NO_SPEECH_THOLD", "1")
+	if c, err = Load(); err != nil || c.NoSpeechThold != 1 {
+		t.Fatalf("允许设到 1: %v %v", c, err)
+	}
+
+	t.Setenv("STT_NO_SPEECH_THOLD", "1.5")
+	if _, err := Load(); err == nil {
+		t.Fatal("超出 0~1 应该报错")
+	}
+}

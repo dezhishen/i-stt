@@ -114,3 +114,7 @@ func isPunctOnly(s string) bool {
 	}
 	return true
 }
+
+// forcedNoSpeechThold 是"确认有语音却没出字"时使用的 no_speech 阈值：
+// 放宽到接近 1 基本等价于"不要因为像静音就整段丢弃"。
+const forcedNoSpeechThold = 0.95

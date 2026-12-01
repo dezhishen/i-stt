@@ -125,7 +125,9 @@ type Backend struct {
 	bestOf         int
 	// retryTemp 是检测到重复循环时的重解温度（<=0 关闭）。
 	retryTemp float64
-	log       *slog.Logger
+	// noSpeechThold 是 whisper 判"没人说话"的阈值（默认 0.6，越大越不容易丢段）。
+	noSpeechThold float64
+	log           *slog.Logger
 
 	mu     sync.Mutex
 	closed bool
@@ -244,7 +246,7 @@ func (b *Backend) Transcribe(ctx context.Context, samples []float32, opts asr.Op
 	// 每段的 token 上限：正常情况下够用，循环时能把"438 步、1047 字"截住。
 	maxTokens := 32 + int(dur*16)
 
-	text, err := b.runFull(trimmed, opts, 0.0, maxTokens)
+	text, err := b.runFull(trimmed, opts, 0.0, maxTokens, b.noSpeechThold)
 	if err != nil {
 		return "", err
 	}
@@ -259,7 +261,7 @@ func (b *Backend) Transcribe(ctx context.Context, samples []float32, opts asr.Op
 		b.logDebug("检测到重复循环，升温重解",
 			"temp", b.retryTemp, "chars", len([]rune(text)),
 			"speech_ratio", fmt.Sprintf("%.2f", stats.Ratio))
-		if retry, rerr := b.runFull(trimmed, opts, b.retryTemp, maxTokens); rerr == nil {
+		if retry, rerr := b.runFull(trimmed, opts, b.retryTemp, maxTokens, b.noSpeechThold); rerr == nil {
 			// 只在重解确实更干净时采纳
 			if len([]rune(retry)) < len([]rune(text)) {
 				text = retry
@@ -275,10 +277,17 @@ func (b *Backend) Transcribe(ctx context.Context, samples []float32, opts asr.Op
 		}
 	}
 
-	// 空结果但音频里明显有人声：whisper 对不足 1 秒的语音会判 no_speech 直接不出字。
-	// 换一个温度再试一次，还不行就把事实记下来（不然用户只看到一个空字符串）。
-	if strings.TrimSpace(text) == "" && stats.Ratio >= minSpeechRatio && b.retryTemp > 0 {
-		if retry, rerr := b.runFull(trimmed, opts, b.retryTemp, maxTokens); rerr == nil {
+	// 空结果但音频里明显有人声：whisper 会把这种"短而弱"的整段判成 no_speech 直接丢弃
+	// （is_no_speech = no_speech_prob > thold && avg_logprob < logprob_thold）。
+	// 服务端唯一能做的补救就是把 no_speech_thold 放宽，强制它出字——
+	// 补静音或把同一段拼两遍都没用：前者让 no_speech_prob 更高，后者只会让它复读。
+	if strings.TrimSpace(text) == "" && stats.Ratio >= minSpeechRatio {
+		forced := b.noSpeechThold
+		if forced < forcedNoSpeechThold {
+			forced = forcedNoSpeechThold
+		}
+		b.logDebug("有语音但输出为空，放宽 no_speech 重解", "no_speech_thold", forced)
+		if retry, rerr := b.runFull(trimmed, opts, 0, maxTokens, forced); rerr == nil {
 			text = strings.TrimSpace(retry)
 		}
 	}
@@ -293,7 +302,7 @@ func (b *Backend) Transcribe(ctx context.Context, samples []float32, opts asr.Op
 
 // runFull 跑一次 whisper_full，返回拼接后的文本。
 // 调用方必须已持有 b.mu。
-func (b *Backend) runFull(samples []float32, opts asr.Options, temperature float64, maxTokens int) (string, error) {
+func (b *Backend) runFull(samples []float32, opts asr.Options, temperature float64, maxTokens int, noSpeech float64) (string, error) {
 	params := C.whisper_full_default_params(C.WHISPER_SAMPLING_GREEDY)
 	params.print_special = false
 	params.print_progress = false
@@ -312,6 +321,11 @@ func (b *Backend) runFull(samples []float32, opts asr.Options, temperature float
 	params.temperature_inc = C.float(b.temperatureInc)
 	if maxTokens > 0 {
 		params.max_tokens = C.int(maxTokens)
+	}
+	// no_speech_thold 决定"这段到底有没有人说话"：概率超过它就整段丢弃（返回空）。
+	// 默认 0.6 对不足 1 秒的语音太严，可以放宽甚至设 1.0 强制出字。
+	if noSpeech > 0 {
+		params.no_speech_thold = C.float(noSpeech)
 	}
 	if b.bestOf > 0 {
 		params.greedy.best_of = C.int(b.bestOf)

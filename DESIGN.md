@@ -372,6 +372,7 @@ Vulkan 不需要 kernel 编译缓存，因此不设 `/cache` 卷。
 | `STT_TEMPERATURE_INC` | `0` | 温度回退步长；`0` = 不重试（延迟可预测），`0.2` = whisper 默认行为 |
 | `STT_BEST_OF` | `1` | 温度 > 0 时的采样候选数（whisper 默认 5） |
 | `STT_RETRY_TEMPERATURE` | `0.3` | 检测到重复循环时的重解温度；`0` = 不重解 |
+| `STT_NO_SPEECH_THOLD` | `0.6` | whisper 判"没人说话"的阈值；调大避免短语音被整段丢弃 |
 | `STT_PORT` | `8788` | 监听端口 |
 | `STT_BIND` | `127.0.0.1` | 监听地址（容器内用 `0.0.0.0`） |
 | `STT_DICT_CACHE` | `64` | 按需加载的 LRU 容量（分组数） |
