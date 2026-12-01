@@ -118,6 +118,9 @@ type Backend struct {
 	modelAudioCtx int
 	// debug 为 true 时，在每次转写后打印 whisper 自己的耗时拆解。
 	debug bool
+	// temperatureInc / bestOf 控制 whisper 的温度回退重试。
+	temperatureInc float64
+	bestOf         int
 
 	mu     sync.Mutex
 	closed bool
@@ -175,11 +178,13 @@ func newBackendImpl(cfg Config) (asr.Backend, error) {
 	}
 
 	b := &Backend{
-		ctx:           ctx,
-		threads:       threads,
-		audioCtx:      cfg.AudioCtx,
-		modelAudioCtx: int(C.whisper_model_n_audio_ctx(ctx)),
-		debug:         cfg.Debug,
+		ctx:            ctx,
+		threads:        threads,
+		audioCtx:       cfg.AudioCtx,
+		modelAudioCtx:  int(C.whisper_model_n_audio_ctx(ctx)),
+		debug:          cfg.Debug,
+		temperatureInc: cfg.TemperatureInc,
+		bestOf:         cfg.BestOf,
 		info: asr.Info{
 			Device:  cfg.DeviceLabel,
 			Model:   cfg.ModelPath,
@@ -225,6 +230,14 @@ func (b *Backend) Transcribe(ctx context.Context, samples []float32, opts asr.Op
 	params.no_context = true
 	params.temperature = 0.0
 	params.n_threads = C.int(b.threads)
+
+	// 温度回退：whisper 默认 temperature_inc=0.2 + greedy.best_of=5。
+	// 噪声音频上会反复重试 × 5 个候选，实测 1.7s 语音能拖到 58s
+	// （2248 个 token × 17.8ms）。默认关掉重试，把延迟变成可预测的。
+	params.temperature_inc = C.float(b.temperatureInc)
+	if b.bestOf > 0 {
+		params.greedy.best_of = C.int(b.bestOf)
+	}
 
 	// whisper 默认按 30 秒窗口算，短音频的 encoder 开销是白付的。
 	// 按实际长度收窄 audio_ctx（STT_AUDIO_CTX 给了就用给的）。

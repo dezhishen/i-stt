@@ -19,6 +19,10 @@ type Config struct {
 	AudioCtx int
 	// Log 用于接收 whisper/ggml 自己的日志（仅 Debug=true 时接管）。
 	Log *slog.Logger
+	// TemperatureInc 是 whisper 温度回退步长；0 = 不重试。
+	TemperatureInc float64
+	// BestOf 是 t>0 时的采样候选数。
+	BestOf int
 	// Debug 为 true 时把 whisper 日志接进 slog，并在每次转写后打印
 	// whisper 自己的耗时拆解（t_encode / t_decode）。
 	Debug bool

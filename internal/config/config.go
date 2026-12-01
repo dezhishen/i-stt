@@ -43,6 +43,11 @@ type Config struct {
 	Threads int    // STT_THREADS, 0 = 由后端决定
 	// AudioCtx 是 encoder 上下文帧数（STT_AUDIO_CTX）；0 = 按音频长度自适应。
 	AudioCtx int
+	// TemperatureInc 是 whisper 温度回退的步长（STT_TEMPERATURE_INC）。
+	// 0 = 不重试（单次解码，延迟可控）；>0 时噪声音频可能被反复重解。
+	TemperatureInc float64
+	// BestOf 是 t>0 时的采样候选数（STT_BEST_OF），默认 1。
+	BestOf int
 
 	// HTTP
 	Bind string // STT_BIND
@@ -137,6 +142,18 @@ func Load() (*Config, error) {
 	}
 	if c.AudioCtx < 0 {
 		return nil, fmt.Errorf("config: STT_AUDIO_CTX 不能为负（0 = 自适应）: %d", c.AudioCtx)
+	}
+	if c.TemperatureInc, err = envFloat("STT_TEMPERATURE_INC", 0); err != nil {
+		return nil, err
+	}
+	if c.TemperatureInc < 0 {
+		return nil, fmt.Errorf("config: STT_TEMPERATURE_INC 不能为负: %v", c.TemperatureInc)
+	}
+	if c.BestOf, err = envInt("STT_BEST_OF", 1); err != nil {
+		return nil, err
+	}
+	if c.BestOf <= 0 {
+		return nil, fmt.Errorf("config: STT_BEST_OF 必须为正: %d", c.BestOf)
 	}
 	if c.SilkRate, err = envInt("STT_SILK_RATE", 24000); err != nil {
 		return nil, err
@@ -370,4 +387,17 @@ func isHTTPURL(s string) bool {
 		return false
 	}
 	return (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
+}
+
+// envFloat 解析浮点环境变量。
+func envFloat(key string, def float64) (float64, error) {
+	v, ok := os.LookupEnv(key)
+	if !ok || v == "" {
+		return def, nil
+	}
+	f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+	if err != nil {
+		return 0, fmt.Errorf("config: %s 必须是数字: %q", key, v)
+	}
+	return f, nil
 }

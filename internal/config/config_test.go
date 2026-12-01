@@ -252,3 +252,35 @@ func TestLoadRejectsBadUploadLimit(t *testing.T) {
 		t.Fatal("STT_MAX_UPLOAD=0 应该报错")
 	}
 }
+
+func TestDecodeKnobsDefaults(t *testing.T) {
+	t.Setenv("STT_TEMPERATURE_INC", "")
+	t.Setenv("STT_BEST_OF", "")
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.TemperatureInc != 0 || c.BestOf != 1 {
+		t.Fatalf("默认值不对: inc=%v best_of=%d", c.TemperatureInc, c.BestOf)
+	}
+
+	t.Setenv("STT_TEMPERATURE_INC", "0.2")
+	t.Setenv("STT_BEST_OF", "5")
+	c, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.TemperatureInc != 0.2 || c.BestOf != 5 {
+		t.Fatalf("覆盖值不对: inc=%v best_of=%d", c.TemperatureInc, c.BestOf)
+	}
+
+	t.Setenv("STT_TEMPERATURE_INC", "abc")
+	if _, err := Load(); err == nil {
+		t.Fatal("非法的 STT_TEMPERATURE_INC 应该报错")
+	}
+	t.Setenv("STT_TEMPERATURE_INC", "0")
+	t.Setenv("STT_BEST_OF", "0")
+	if _, err := Load(); err == nil {
+		t.Fatal("STT_BEST_OF=0 应该报错")
+	}
+}

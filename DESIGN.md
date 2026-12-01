@@ -365,6 +365,8 @@ Vulkan 不需要 kernel 编译缓存，因此不设 `/cache` 卷。
 | `STT_DEVICE` | `GPU` | 推理设备：`GPU` / `CPU` / `GPU.N` |
 | `STT_THREADS` | `min(4, NumCPU)` | whisper 线程数 |
 | `STT_AUDIO_CTX` | `0`（自适应） | encoder 上下文帧数；0 = 按音频长度收窄（§10.4），`1500` = 总按 30s 窗口 |
+| `STT_TEMPERATURE_INC` | `0` | 温度回退步长；`0` = 不重试（延迟可预测），`0.2` = whisper 默认行为 |
+| `STT_BEST_OF` | `1` | 温度 > 0 时的采样候选数（whisper 默认 5） |
 | `STT_PORT` | `8788` | 监听端口 |
 | `STT_BIND` | `127.0.0.1` | 监听地址（容器内用 `0.0.0.0`） |
 | `STT_DICT_CACHE` | `64` | 按需加载的 LRU 容量（分组数） |
@@ -691,6 +693,14 @@ grep '转写完成' <容器日志>                    # 看 took= / decode_ms / 
 它是上游支持的正规参数（`whisper_full_params.audio_ctx`，`whisper.h` 注明
 "overwrite the audio context size (0 = use default)"，只校验不超过模型上限），
 代价是上下文比音频还短时尾部会被截断——所以公式必须按实际长度算，不能拍脑袋给个常数。
+
+**另一半耗时在温度回退**：whisper 默认 `temperature_inc=0.2` + `greedy.best_of=5`。
+输出置信度低于阈值时会升温重试，每次重试再跑 5 个候选。实测一条 1.7s 微信语音：
+`fallbacks=3`、解码 2248 个 token × 17.8ms ≈ 40s，加采样 11s，总 **58s**，结果只有 2–7 个字。
+
+处理：默认 `STT_TEMPERATURE_INC=0`、`STT_BEST_OF=1`——单次解码，延迟可预测；
+重试并没有把结果救回来，只是把单实例 GPU 卡住。需要质量回退时把 `STT_TEMPERATURE_INC`
+调回 `0.2`。
 
 ---
 

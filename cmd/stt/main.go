@@ -115,14 +115,16 @@ func run() (err error) {
 	log.Info("可见计算设备", "devices", names)
 
 	backend, err := whispercpp.New(whispercpp.Config{
-		ModelPath:   modelPath,
-		DeviceLabel: device.Raw,
-		UseGPU:      device.IsGPU(),
-		GPUIndex:    device.Index,
-		Threads:     cfg.Threads,
-		AudioCtx:    cfg.AudioCtx,
-		Log:         log,
-		Debug:       strings.EqualFold(cfg.LogLevel, "debug"),
+		ModelPath:      modelPath,
+		DeviceLabel:    device.Raw,
+		UseGPU:         device.IsGPU(),
+		GPUIndex:       device.Index,
+		Threads:        cfg.Threads,
+		AudioCtx:       cfg.AudioCtx,
+		Log:            log,
+		Debug:          strings.EqualFold(cfg.LogLevel, "debug"),
+		TemperatureInc: cfg.TemperatureInc,
+		BestOf:         cfg.BestOf,
 	})
 	if err != nil {
 		return err
