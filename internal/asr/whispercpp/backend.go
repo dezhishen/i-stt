@@ -274,6 +274,20 @@ func (b *Backend) Transcribe(ctx context.Context, samples []float32, opts asr.Op
 			text = collapsed
 		}
 	}
+
+	// 空结果但音频里明显有人声：whisper 对不足 1 秒的语音会判 no_speech 直接不出字。
+	// 换一个温度再试一次，还不行就把事实记下来（不然用户只看到一个空字符串）。
+	if strings.TrimSpace(text) == "" && stats.Ratio >= minSpeechRatio && b.retryTemp > 0 {
+		if retry, rerr := b.runFull(trimmed, opts, b.retryTemp, maxTokens); rerr == nil {
+			text = strings.TrimSpace(retry)
+		}
+	}
+	if strings.TrimSpace(text) == "" && stats.Ratio >= minSpeechRatio {
+		b.logWarn("音频有语音但模型没有输出",
+			"dur", fmt.Sprintf("%.2f", stats.Duration),
+			"speech_ratio", fmt.Sprintf("%.2f", stats.Ratio),
+			"hint", "有效语音太短（<1s）时 whisper 会判 no_speech；换更长的音频或更大的模型")
+	}
 	return text, nil
 }
 
@@ -376,9 +390,15 @@ func (b *Backend) Close() error {
 	return nil
 }
 
-// logDebug 只在有 logger 时打日志，避免 nil 判断散落各处。
+// logDebug / logWarn 只在有 logger 时打日志，避免 nil 判断散落各处。
 func (b *Backend) logDebug(msg string, args ...any) {
 	if b.log != nil {
 		b.log.Debug(msg, args...)
+	}
+}
+
+func (b *Backend) logWarn(msg string, args ...any) {
+	if b.log != nil {
+		b.log.Warn(msg, args...)
 	}
 }
