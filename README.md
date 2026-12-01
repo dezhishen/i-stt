@@ -237,6 +237,9 @@ git tag v1.0.0 && git push origin v1.0.0   # 触发 Release 工作流
 不想落盘就 `-e STT_LOG_FILE=off`，交给外部采集器。日志文件目录会自动创建；
 打不开时不会阻断启动，只是回落成只写 stdout 并警告一句。
 
+排障时开 `-e STT_LOG=debug`：除访问日志外，whisper/ggml 自己的日志也会并进来
+（统一进 slog，包括滚动文件），每次转写还会打印 `t_mel / t_encode / t_decode`。
+
 模型缺失、设备不匹配、端口占用这类致命错误也会写进日志文件，
 容器退出了照样能查到原因。
 

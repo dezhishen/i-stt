@@ -121,6 +121,8 @@ func run() (err error) {
 		GPUIndex:    device.Index,
 		Threads:     cfg.Threads,
 		AudioCtx:    cfg.AudioCtx,
+		Log:         log,
+		Debug:       strings.EqualFold(cfg.LogLevel, "debug"),
 	})
 	if err != nil {
 		return err

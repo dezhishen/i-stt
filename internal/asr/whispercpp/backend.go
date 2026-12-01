@@ -56,6 +56,18 @@ static inline const char * stt_device_desc(int i) {
 static inline const char * stt_system_info(void) {
 	return whisper_print_system_info();
 }
+
+// 日志桥：whisper/ggml 默认直接写 stderr，拿不到结构化字段，也不会进滚动日志。
+// 开 debug 时换成回调，统一进 slog。
+extern void sttWhisperLog(int level, const char * text, void * user_data);
+
+static void stt_log_bridge(enum ggml_log_level level, const char * text, void * user_data) {
+	sttWhisperLog((int) level, text, user_data);
+}
+
+static inline void stt_install_log_bridge(void) {
+	whisper_log_set(stt_log_bridge, NULL);
+}
 */
 import "C"
 
@@ -104,6 +116,8 @@ type Backend struct {
 	audioCtx int
 	// modelAudioCtx 是模型支持的上限（whisper_model_n_audio_ctx）。
 	modelAudioCtx int
+	// debug 为 true 时，在每次转写后打印 whisper 自己的耗时拆解。
+	debug bool
 
 	mu     sync.Mutex
 	closed bool
@@ -165,11 +179,19 @@ func newBackendImpl(cfg Config) (asr.Backend, error) {
 		threads:       threads,
 		audioCtx:      cfg.AudioCtx,
 		modelAudioCtx: int(C.whisper_model_n_audio_ctx(ctx)),
+		debug:         cfg.Debug,
 		info: asr.Info{
 			Device:  cfg.DeviceLabel,
 			Model:   cfg.ModelPath,
 			Backend: backendName,
 		},
+	}
+
+	// 只有开 debug 才接管 whisper 的日志：否则保持它写 stderr 的原行为，
+	// 免得 info 级日志里多出十几行模型加载细节。
+	if cfg.Debug && cfg.Log != nil {
+		whisperLogger.Store(cfg.Log.With("component", "whisper"))
+		C.stt_install_log_bridge()
 	}
 	return b, nil
 }
@@ -229,6 +251,10 @@ func (b *Backend) Transcribe(ctx context.Context, samples []float32, opts asr.Op
 	rc := C.whisper_full(b.ctx, params, (*C.float)(&samples[0]), C.int(len(samples)))
 	if rc != 0 {
 		return "", fmt.Errorf("%w: whisper_full 返回 %d", asr.ErrTranscribe, int(rc))
+	}
+	if b.debug {
+		// whisper 自己的拆分：t_mel / t_encode / t_decode / total
+		C.whisper_print_timings(b.ctx)
 	}
 
 	n := int(C.whisper_full_n_segments(b.ctx))

@@ -672,6 +672,10 @@ sttctl transcribe /data/1.7s-zh.wav --json   # 看 dur
 grep '转写完成' <容器日志>                    # 看 took= / decode_ms / infer_ms / rtf
 ```
 
+需要更细的拆分时开 `STT_LOG=debug`：whisper 自己的日志会通过 `whisper_log_set`
+接管进 slog（不再直接写 stderr），每次转写后额外打印 `whisper_print_timings`，
+里面有 `t_mel` / `t_encode` / `t_decode` / `total time` 四段。
+
 目标是 1.7s 中文音频端到端 ≤ 3s。若 Vulkan 在 N100 上不达标，回退路径是 `STT_DEVICE=CPU`
 或换更小/量化的 `ggml-*` 模型，而不是换技术栈。
 
