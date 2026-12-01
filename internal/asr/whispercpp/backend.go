@@ -307,7 +307,8 @@ func (b *Backend) Transcribe(ctx context.Context, samples []float32, opts asr.Op
 
 	// 还是空：不靠放宽 no_speech 去"逼"出文本（那等于允许它对真静音编内容），
 	// 只把事实写进日志，让调用方知道是"没听清"而不是"没说话"。
-	if strings.TrimSpace(text) == "" && stats.Ratio >= minSpeechRatio {
+	text = asr.SanitizeUTF8(strings.TrimSpace(text))
+	if text == "" && stats.Ratio >= minSpeechRatio {
 		b.logWarn("音频有语音但模型没有输出",
 			"dur", fmt.Sprintf("%.2f", stats.Duration),
 			"copies", copies,
@@ -403,7 +404,9 @@ func (b *Backend) runFull(samples []float32, opts asr.Options, temperature float
 			"no_speech_min", fmt.Sprintf("%.2f", lo),
 			"no_speech_max", fmt.Sprintf("%.2f", hi))
 	}
-	return strings.TrimSpace(sb.String()), nil
+	// whisper 的 token 是字节级 BPE，max_tokens 可能切在多字节字符中间，
+	// 直接返回会在 JSON 里变成 U+FFFD，所以先回退到合法字符边界。
+	return asr.SanitizeUTF8(strings.TrimSpace(sb.String())), nil
 }
 
 // Close 释放模型上下文，可重复调用。
