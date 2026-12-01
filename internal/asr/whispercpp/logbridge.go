@@ -43,10 +43,10 @@ func sttWhisperLog(level C.int, text *C.char, _ unsafe.Pointer) {
 	}
 	switch int(level) {
 	case ggmlLogError:
-		logger.Error("whisper", "msg", msg)
+		logger.Error("whisper 报错", "text", msg)
 	case ggmlLogWarn:
-		logger.Warn("whisper", "msg", msg)
+		logger.Warn("whisper 警告", "text", msg)
 	default: // DEBUG / INFO / CONT 都归到 debug，避免污染 info 级日志
-		logger.Debug("whisper", "msg", msg)
+		logger.Debug("whisper", "text", msg)
 	}
 }
