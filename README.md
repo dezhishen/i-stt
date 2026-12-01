@@ -65,10 +65,11 @@ make build       # CGO + -tags whispercpp → bin/stt
 （ggml 的 CPU 后端一直链在里面）。不带 `-tags whispercpp` 构建出来的是桩，
 启动时会显式失败，不会假装能推理（R3）。
 
-> 编辑器提示：`internal/asr/whispercpp/backend.go` 带 `//go:build whispercpp`，
-> gopls 默认会提示 "excluded due to build tags"。需要编辑器里也走真实实现时，
-> 在 `.vscode/settings.json` 里加 `"gopls": {"buildFlags": ["-tags=whispercpp"]}`
-> （前提是已执行过 `make whisper`）。
+> 编辑器提示：`internal/asr/whispercpp/backend.go` 带 `//go:build whispercpp`。
+> 仓库里的 `.vscode/settings.json` 已经把 gopls 配成 `-tags=whispercpp`，
+> 编辑器会按真实实现分析；代价是 `stub.go`（`!whispercpp`）会显示一条
+> "excluded due to build tags" 的提示——两个文件互斥，这类提示无法完全消除。
+> 该配置要求先执行过 `make whisper`（`third_party/whisper.cpp` 存在）。
 
 只跑 HTTP/词典单测（不需要 whisper.cpp）：
 

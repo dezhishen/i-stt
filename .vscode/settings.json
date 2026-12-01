@@ -1,0 +1,12 @@
+{
+  // internal/asr/whispercpp/backend.go 绑定的是真实推理后端，构建标签为
+  // //go:build whispercpp。默认情况下 gopls 会把它判成 "excluded due to build tags"，
+  // 这里让 gopls 也按真实实现分析（前提：已执行 `make whisper`，
+  // 即 third_party/whisper.cpp 存在）。
+  //
+  // 副作用：这样 stub.go（//go:build !whispercpp）会成为被排除的那个文件。
+  // 二者互斥，所以永远只会有一个文件提示"被构建标签排除"，属于预期。
+  "gopls": {
+    "buildFlags": ["-tags=whispercpp"]
+  }
+}
