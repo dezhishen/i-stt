@@ -59,6 +59,7 @@ ENV STT_MODELS_DIR=/models \
     STT_DEVICE=GPU \
     STT_PORT=8788 \
     STT_BIND=0.0.0.0 \
+    STT_DICT_DIR=/dict \
     STT_DICT=/dict/stt-dict.json \
     STT_LOCK=/tmp/stt-gpu-server.lock \
     STT_SILK_DECODER=/usr/local/bin/silk_v3_decoder
