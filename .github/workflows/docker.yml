@@ -68,9 +68,10 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      # 正式版上线后，同版本的预发布镜像 tag（如 0.0.1-rc1）就该消失了：
-      # 一个产物只留一个名字。best-effort，权限不够也不拖红构建。
-      - name: 清理同版本预发布镜像
+      # 一个产物只留一个名字：清掉历史遗留的 main / sha-xxxxx tag 和同版本预发布
+      # （如 0.0.1-rc1）。只有当一个 manifest 上的 tag 全是这种垃圾时才删，
+      # 保证 dev / latest / 正式版本 tag 不会被连带删掉。best-effort。
+      - name: 清理过期镜像 tag
         if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
         continue-on-error: true
         env:
@@ -79,10 +80,24 @@ jobs:
         run: |
           set -u
           ver="${VER#v}"
-          ids="$(gh api --paginate "/user/packages/container/i-stt/versions" \
-            --jq ".[] | select(.metadata.container.tags[]? | startswith(\"${ver}-\")) | .id" || true)"
+          gh api --paginate --slurp "/user/packages/container/i-stt/versions" > /tmp/pkgs.json \
+            || { echo "读不到镜像版本列表，跳过"; exit 0; }
+          ids="$(python3 - "${ver}" <<'PY'
+          import json, sys
+          ver = sys.argv[1]
+          drop = []
+          for v in json.load(open("/tmp/pkgs.json")):
+              tags = ((v.get("metadata") or {}).get("container") or {}).get("tags") or []
+              if not tags:
+                  continue
+              # 每条 tag 都可丢弃时，整个 manifest 才能删
+              if all(t == "main" or t.startswith("sha-") or t.startswith(ver + "-") for t in tags):
+                  drop.append(str(v["id"]))
+          print(" ".join(drop))
+          PY
+          )"
           if [ -z "${ids}" ]; then
-            echo "没有需要清理的预发布镜像"
+            echo "没有需要清理的镜像 tag"
             exit 0
           fi
           for id in ${ids}; do
