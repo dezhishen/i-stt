@@ -138,3 +138,21 @@ func RepeatToMin(samples []float32, minDur float64, sampleRate, maxCopies int) (
 	}
 	return out, copies
 }
+
+// PadTo 把音频末尾补零到至少 minDur 秒；返回新切片与是否补过。
+//
+// whisper.cpp 对短于 1.0s 的输入直接不做处理（issue #39：mel 少于 100 帧即 return 0），
+// 上游自己的提示也是 "consider padding the input audio with silence"。
+// 补静音只是凑长度，不会伪造内容。
+func PadTo(samples []float32, minDur float64, sampleRate int) ([]float32, bool) {
+	if sampleRate <= 0 || minDur <= 0 {
+		return samples, false
+	}
+	want := int(math.Ceil(minDur * float64(sampleRate)))
+	if len(samples) >= want {
+		return samples, false
+	}
+	out := make([]float32, want)
+	copy(out, samples)
+	return out, true
+}

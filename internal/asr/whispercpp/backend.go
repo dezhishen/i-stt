@@ -193,8 +193,12 @@ func newBackendImpl(cfg Config) (asr.Backend, error) {
 		modelAudioCtx:  int(C.whisper_model_n_audio_ctx(ctx)),
 		debug:          cfg.Debug,
 		temperatureInc: cfg.TemperatureInc,
-		bestOf:         cfg.BestOf, retryTemp: cfg.RetryTemperature,
-		log: cfg.Log, info: asr.Info{
+		bestOf:         cfg.BestOf,
+		retryTemp:      cfg.RetryTemperature,
+		noSpeechThold:  cfg.NoSpeechThold,
+		minSpeechDur:   cfg.MinSpeechSeconds,
+		log:            cfg.Log,
+		info: asr.Info{
 			Device:  cfg.DeviceLabel,
 			Model:   cfg.ModelPath,
 			Backend: backendName,
@@ -256,6 +260,14 @@ func (b *Backend) Transcribe(ctx context.Context, samples []float32, opts asr.Op
 			"from", fmt.Sprintf("%.2f", stats.Duration),
 			"to", fmt.Sprintf("%.2f", float64(len(pcm))/float64(audio.TargetRate)),
 			"copies", copies)
+	}
+	// whisper 硬性要求 ≥1s（whisper.cpp issue #39：少于 100 帧 mel 直接 return 0，
+	// 一个字都不出）。补静音不会伪造内容，也是上游自己建议的做法。
+	if padded, ok := asr.PadTo(pcm, whisperMinInputSec, audio.TargetRate); ok {
+		b.logDebug("补静音到 whisper 最小输入时长",
+			"from", fmt.Sprintf("%.2f", float64(len(pcm))/float64(audio.TargetRate)),
+			"to", fmt.Sprintf("%.2f", whisperMinInputSec))
+		pcm = padded
 	}
 	dur := float64(len(pcm)) / float64(audio.TargetRate)
 	// 每段的 token 上限：正常情况下够用，循环时能把"438 步、1047 字"截住。

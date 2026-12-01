@@ -110,3 +110,28 @@ func TestRepeatToMin(t *testing.T) {
 		}
 	})
 }
+
+func TestPadTo(t *testing.T) {
+	const sr = 16000
+	short := make([]float32, sr/2) // 0.5s
+
+	got, padded := PadTo(short, 1.0, sr)
+	if !padded {
+		t.Fatal("0.5s 应该被补到 1s")
+	}
+	if len(got) != sr {
+		t.Fatalf("补后长度 %d，期望 %d", len(got), sr)
+	}
+	if got[0] != short[0] || got[len(short)] != 0 {
+		t.Fatal("补的内容必须是尾部静音，不能动原样本")
+	}
+
+	long := make([]float32, 2*sr)
+	if got, padded := PadTo(long, 1.0, sr); padded || len(got) != len(long) {
+		t.Fatal("够长就不该补")
+	}
+
+	if _, padded := PadTo(short, 0, sr); padded {
+		t.Fatal("minDur=0 时不该补")
+	}
+}

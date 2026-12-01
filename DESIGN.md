@@ -724,6 +724,11 @@ grep '转写完成' <容器日志>                    # 看 took= / decode_ms / 
 - **重复折叠**（`CollapseRepeats`）：重解也跳不出循环时，把 20 遍压成 1 遍——
   宁可少一句话，也不要给调用方 1047 个字的乱码。
 
+**whisper 有 1 秒硬下限**：`whisper_full` 看到 mel 不足 100 帧（1.0s）时直接
+`return 0`——一个字都不出，日志里只有一句 `input is too short ... consider padding
+the input audio with silence`（upstream issue #39）。所以再短的音频也要补静音到 1.0s，
+这一步与"重复拼接"是两件事：补静音凑长度（不伪造内容），重复拼接给模型更多信号。
+
 **短语音的正确做法是"重复"，不是"放宽阈值"**：`no_speech_thold` 一放宽，模型对真静音
 也会编出文本，等于把底线丢了。保内容的做法是把同一段语音重复拼接到 `STT_MIN_SPEECH_SECONDS`
 （默认 1.2s，最多 3 份），输出自然是 N 份同样的文本，再由 `CollapseRepeats` 压回一份。
