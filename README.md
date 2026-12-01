@@ -205,6 +205,7 @@ git tag v1.0.0 && git push origin v1.0.0   # 触发 Release 工作流
 | `STT_MODEL_SHA256` | — | 可选，下载完成后校验摘要（启用后每次启动会全量读一遍） |
 | `STT_DEVICE` | `GPU` | `GPU` / `GPU.N` / `CPU`；请求 GPU 但无 GPU 设备 → 启动失败 |
 | `STT_THREADS` | `min(4, NumCPU)` | whisper 线程数 |
+| `STT_AUDIO_CTX` | `0`（自适应） | encoder 上下文帧数；0 = 按音频长度收窄，`1500` = 总按 30s 窗口 |
 | `STT_PORT` | `8788` | 监听端口 |
 | `STT_BIND` | `127.0.0.1` | 监听地址（容器内 `0.0.0.0`） |
 | `STT_DICT_CACHE` | `64` | 按需加载的 LRU 容量（分组数） |

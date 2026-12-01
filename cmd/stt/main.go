@@ -120,6 +120,7 @@ func run() (err error) {
 		UseGPU:      device.IsGPU(),
 		GPUIndex:    device.Index,
 		Threads:     cfg.Threads,
+		AudioCtx:    cfg.AudioCtx,
 	})
 	if err != nil {
 		return err

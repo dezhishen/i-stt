@@ -12,4 +12,7 @@ type Config struct {
 	GPUIndex int
 	// Threads <= 0 时自动取值。
 	Threads int
+	// AudioCtx 是 encoder 上下文帧数（STT_AUDIO_CTX）。
+	// <= 0 表示按音频长度自适应（见 tuning.go），小音频能快一个数量级。
+	AudioCtx int
 }

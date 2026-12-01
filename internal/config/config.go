@@ -41,6 +41,8 @@ type Config struct {
 	// 推理
 	Device  string // STT_DEVICE: GPU / CPU / GPU.N
 	Threads int    // STT_THREADS, 0 = 由后端决定
+	// AudioCtx 是 encoder 上下文帧数（STT_AUDIO_CTX）；0 = 按音频长度自适应。
+	AudioCtx int
 
 	// HTTP
 	Bind string // STT_BIND
@@ -129,6 +131,12 @@ func Load() (*Config, error) {
 	c.LogMaxAge = time.Duration(logAge) * 24 * time.Hour
 	if c.Threads, err = envInt("STT_THREADS", 0); err != nil {
 		return nil, err
+	}
+	if c.AudioCtx, err = envInt("STT_AUDIO_CTX", 0); err != nil {
+		return nil, err
+	}
+	if c.AudioCtx < 0 {
+		return nil, fmt.Errorf("config: STT_AUDIO_CTX 不能为负（0 = 自适应）: %d", c.AudioCtx)
 	}
 	if c.SilkRate, err = envInt("STT_SILK_RATE", 24000); err != nil {
 		return nil, err

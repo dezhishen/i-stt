@@ -204,6 +204,7 @@ func (s *Server) handleTranscribe(w http.ResponseWriter, r *http.Request) {
 		s.writeAudioError(w, err)
 		return
 	}
+	decodeTook := time.Since(started)
 
 	// 2) 词典：显式指定的分组优先；没指定则回退到服务端默认分组（STT_DEFAULT_GROUPS）
 	groups := req.Groups
@@ -223,12 +224,14 @@ func (s *Server) handleTranscribe(w http.ResponseWriter, r *http.Request) {
 
 	// 3) 推理
 	info := s.asr.Info()
+	inferStart := time.Now()
 	raw, err := s.asr.Transcribe(r.Context(), decoded.Samples, asr.Options{Language: lang, Prompt: prompt})
 	if err != nil {
 		s.log.Error("推理失败", "err", err, "input", req.Input(), "took", time.Since(started))
 		writeError(w, http.StatusInternalServerError, "Transcribe: "+err.Error())
 		return
 	}
+	inferTook := time.Since(inferStart)
 
 	// 4) 词典替换 + 去尾部标点（DESIGN.md §5.4）
 	raw = strings.TrimSpace(raw)
@@ -241,14 +244,22 @@ func (s *Server) handleTranscribe(w http.ResponseWriter, r *http.Request) {
 		Groups: view.Groups,
 		Dur:    roundDur(decoded.Duration()),
 	})
-	s.log.Info("转写完成",
+	// decode / infer 分开记：短语音的耗时大头在 encoder（whisper 按 30s 窗口算），
+	// rtf > 1 通常意味着没走 GPU 或 audio_ctx 没收窄（DESIGN.md §10.4）。
+	attrs := []any{
 		"took", time.Since(started).Round(time.Millisecond).String(),
+		"decode_ms", decodeTook.Milliseconds(),
+		"infer_ms", inferTook.Milliseconds(),
 		"dur", fmt.Sprintf("%.2f", decoded.Duration()),
 		"device", info.Device,
 		"lang", lang,
 		"groups", view.Groups,
 		"chars", len([]rune(text)),
-	)
+	}
+	if d := decoded.Duration(); d > 0 {
+		attrs = append(attrs, "rtf", fmt.Sprintf("%.2f", time.Since(started).Seconds()/d))
+	}
+	s.log.Info("转写完成", attrs...)
 }
 
 func (s *Server) writeAudioError(w http.ResponseWriter, err error) {

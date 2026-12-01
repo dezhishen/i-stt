@@ -364,6 +364,7 @@ Vulkan 不需要 kernel 编译缓存，因此不设 `/cache` 卷。
 | `STT_MODEL_SHA256` | — | 可选，下载完成后校验摘要（64 位十六进制；启用后每次启动会全量读一遍） |
 | `STT_DEVICE` | `GPU` | 推理设备：`GPU` / `CPU` / `GPU.N` |
 | `STT_THREADS` | `min(4, NumCPU)` | whisper 线程数 |
+| `STT_AUDIO_CTX` | `0`（自适应） | encoder 上下文帧数；0 = 按音频长度收窄（§10.4），`1500` = 总按 30s 窗口 |
 | `STT_PORT` | `8788` | 监听端口 |
 | `STT_BIND` | `127.0.0.1` | 监听地址（容器内用 `0.0.0.0`） |
 | `STT_DICT_CACHE` | `64` | 按需加载的 LRU 容量（分组数） |
@@ -668,11 +669,24 @@ CLI 从 SDK 构建（`sdk/go/cmd/sttctl`），不引入第二套协议；skill �
 
 ```bash
 sttctl transcribe /data/1.7s-zh.wav --json   # 看 dur
-grep '转写完成' <容器日志>                    # 看 took=
+grep '转写完成' <容器日志>                    # 看 took= / decode_ms / infer_ms / rtf
 ```
 
 目标是 1.7s 中文音频端到端 ≤ 3s。若 Vulkan 在 N100 上不达标，回退路径是 `STT_DEVICE=CPU`
 或换更小/量化的 `ggml-*` 模型，而不是换技术栈。
+
+**为什么短音频会"看起来很慢"**：whisper 永远按 30 秒窗口处理——mel 缓冲宽度是
+`2 * audio_ctx` 帧，默认 `audio_ctx = 1500` 即 3000 帧 = 30 秒。所以 1.7 秒的语音
+和 30 秒的语音付**同样的 encoder 代价**，日志里表现为 `took` 几乎不随 `dur` 变化
+（实测 Intel ADL-N 核显 + `ggml-small`：dur=1.70 → 7.7s，dur=4.03 → 7.6s）。
+
+处理：按音频长度收窄 `audio_ctx`（`internal/asr/whispercpp/tuning.go`），
+公式是 `ceil(samples/320)` 再留 10% + 8 帧余量，下限 64、上限取模型的 `n_audio_ctx`。
+`STT_AUDIO_CTX=N` 可钉死数值（`1500` 等价于旧行为，追求最快可设 `768`）。
+
+它是上游支持的正规参数（`whisper_full_params.audio_ctx`，`whisper.h` 注明
+"overwrite the audio context size (0 = use default)"，只校验不超过模型上限），
+代价是上下文比音频还短时尾部会被截断——所以公式必须按实际长度算，不能拍脑袋给个常数。
 
 ---
 

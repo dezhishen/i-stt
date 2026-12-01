@@ -100,6 +100,10 @@ type Backend struct {
 	ctx     *C.struct_whisper_context
 	info    asr.Info
 	threads int
+	// audioCtx 是用户指定的 encoder 上下文；0 = 按音频长度自适应。
+	audioCtx int
+	// modelAudioCtx 是模型支持的上限（whisper_model_n_audio_ctx）。
+	modelAudioCtx int
 
 	mu     sync.Mutex
 	closed bool
@@ -157,8 +161,10 @@ func newBackendImpl(cfg Config) (asr.Backend, error) {
 	}
 
 	b := &Backend{
-		ctx:     ctx,
-		threads: threads,
+		ctx:           ctx,
+		threads:       threads,
+		audioCtx:      cfg.AudioCtx,
+		modelAudioCtx: int(C.whisper_model_n_audio_ctx(ctx)),
 		info: asr.Info{
 			Device:  cfg.DeviceLabel,
 			Model:   cfg.ModelPath,
@@ -197,6 +203,17 @@ func (b *Backend) Transcribe(ctx context.Context, samples []float32, opts asr.Op
 	params.no_context = true
 	params.temperature = 0.0
 	params.n_threads = C.int(b.threads)
+
+	// whisper 默认按 30 秒窗口算，短音频的 encoder 开销是白付的。
+	// 按实际长度收窄 audio_ctx（STT_AUDIO_CTX 给了就用给的）。
+	audioCtx := b.audioCtx
+	if audioCtx <= 0 {
+		audioCtx = AudioCtxFor(len(samples), b.modelAudioCtx)
+	}
+	if b.modelAudioCtx > 0 && audioCtx > b.modelAudioCtx {
+		audioCtx = b.modelAudioCtx
+	}
+	params.audio_ctx = C.int(audioCtx)
 
 	if lang := strings.TrimSpace(opts.Language); lang != "" && !strings.EqualFold(lang, "auto") {
 		cLang := C.CString(lang)
