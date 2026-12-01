@@ -54,6 +54,9 @@ jobs:
           labels: |
             org.opencontainers.image.title=i-stt
             org.opencontainers.image.description=本地语音转写服务（whisper.cpp + Vulkan）
+            org.opencontainers.image.licenses=MIT
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.url=${{ github.server_url }}/${{ github.repository }}
 
       - name: Build（PR 只构建不推送）
         uses: docker/build-push-action@v7

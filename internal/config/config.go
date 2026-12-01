@@ -52,7 +52,11 @@ type Config struct {
 	MaxDuration time.Duration // STT_MAX_DURATION
 
 	// 日志
-	LogLevel string // STT_LOG
+	LogLevel     string        // STT_LOG
+	LogFile      string        // STT_LOG_FILE（off/none/- 表示只写 stdout）
+	LogMaxSize   int64         // STT_LOG_MAX_SIZE，单文件上限（字节）
+	LogMaxBackup int           // STT_LOG_MAX_BACKUPS，保留份数
+	LogMaxAge    time.Duration // STT_LOG_MAX_AGE，备份保留期
 }
 
 // Load 从环境变量构建配置，不校验文件系统。
@@ -70,6 +74,7 @@ func Load() (*Config, error) {
 		SilkDecoder: env("STT_SILK_DECODER", "silk_v3_decoder"),
 		LogLevel:    strings.ToLower(env("STT_LOG", "info")),
 	}
+	c.LogFile = env("STT_LOG_FILE", filepath.Join(c.DataDir, "logs", "stt.log"))
 	c.DefaultGroups = splitList(os.Getenv("STT_DEFAULT_GROUPS"))
 
 	var err error
@@ -79,6 +84,22 @@ func Load() (*Config, error) {
 	if c.DictCache <= 0 {
 		return nil, fmt.Errorf("config: STT_DICT_CACHE 必须为正数（按需加载的分组上限）")
 	}
+	logSize, err := envInt("STT_LOG_MAX_SIZE", 10<<20)
+	if err != nil {
+		return nil, err
+	}
+	if logSize <= 0 {
+		return nil, fmt.Errorf("config: STT_LOG_MAX_SIZE 必须为正数（字节）")
+	}
+	c.LogMaxSize = int64(logSize)
+	if c.LogMaxBackup, err = envInt("STT_LOG_MAX_BACKUPS", 5); err != nil {
+		return nil, err
+	}
+	logAge, err := envInt("STT_LOG_MAX_AGE", 7)
+	if err != nil {
+		return nil, err
+	}
+	c.LogMaxAge = time.Duration(logAge) * 24 * time.Hour
 	if c.Threads, err = envInt("STT_THREADS", 0); err != nil {
 		return nil, err
 	}

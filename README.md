@@ -4,6 +4,7 @@
 [![Docker](https://github.com/dezhishen/i-stt/actions/workflows/docker.yml/badge.svg)](https://github.com/dezhishen/i-stt/actions/workflows/docker.yml)
 [![Release](https://github.com/dezhishen/i-stt/actions/workflows/release.yml/badge.svg)](https://github.com/dezhishen/i-stt/actions/workflows/release.yml)
 [![Go](https://img.shields.io/github/go-mod/go-version/dezhishen/i-stt)](go.mod)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 本地语音转写服务：接收任意音频（含微信 silk），走 Intel iGPU（Vulkan）推理，返回文本。
 服务层全部用 Go，推理由 whisper.cpp（cgo + Vulkan）承担；完整设计与契约见 `DESIGN.md`。
@@ -192,7 +193,6 @@ git tag v1.0.0 && git push origin v1.0.0   # 触发 Release 工作流
 | `STT_PORT` | `8788` | 监听端口 |
 | `STT_BIND` | `127.0.0.1` | 监听地址（容器内 `0.0.0.0`） |
 | `STT_DICT_CACHE` | `64` | 按需加载的 LRU 容量（分组数） |
-| `STT_DEFAULT_GROUPS` | — | 请求未带 `groups` 时使用的分组（逗号分隔） |
 | `STT_DEFAULT_GROUPS` | 空 | 请求不带 `groups` 时的默认分组（逗号分隔）；空 = 不启用词典 |
 | `STT_PROMPT` | 内置中文提示词 | 基础领域提示词 |
 | `STT_LOCK` | `/tmp/stt-gpu-server.lock` | 单实例锁 |
@@ -201,6 +201,37 @@ git tag v1.0.0 && git push origin v1.0.0   # 触发 Release 工作流
 | `STT_SILK_RATE` | `24000` | silk 解码器输出的原始采样率 |
 | `STT_MAX_DURATION` | `300` | 单次音频秒数上限，超出 400 |
 | `STT_LOG` | `info` | `debug` / `info` / `warn` / `error` |
+| `STT_LOG_FILE` | `$STT_DATA_DIR/logs/stt.log` | 日志文件；`off`/`none`/`-` = 只写 stdout |
+| `STT_LOG_MAX_SIZE` | `10485760`（10 MiB） | 单文件上限，超过即滚动 |
+| `STT_LOG_MAX_BACKUPS` | `5` | 滚动保留份数 |
+| `STT_LOG_MAX_AGE` | `7` | 历史文件保留天数 |
+
+## 日志
+
+日志同时写 stdout 和文件，容器里 `docker logs` 照旧能用，卷里也留得下排障现场：
+
+```
+/data/logs/
+  stt.log                      # 当前日志
+  stt.log.20261201T112100.000  # 滚动归档，按时间命名
+```
+
+超 10 MiB 自动滚动；归档先按天数（默认 7 天）删超期，再只留最新 5 份。
+不想落盘就 `-e STT_LOG_FILE=off`，交给外部采集器。日志文件目录会自动创建；
+打不开时不会阻断启动，只是回落成只写 stdout 并警告一句。
+
+模型缺失、设备不匹配、端口占用这类致命错误也会写进日志文件，
+容器退出了照样能查到原因。
+
+## 许可证
+
+本项目采用 **MIT** 许可证，见 [`LICENSE`](LICENSE)。
+
+选它是因为在满足所有依赖许可的前提下最宽松：对使用者只有保留版权声明这一项要求，
+可商用、可修改、可闭源分发。
+
+直接或间接打包进产物的第三方组件（whisper.cpp / ggml / silk-v3-decoder / ffmpeg / Vulkan 相关库）
+及其许可义务见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。
 
 ## 验收
 

@@ -355,7 +355,6 @@ Vulkan 不需要 kernel 编译缓存，因此不设 `/cache` 卷。
 | `STT_PORT` | `8788` | 监听端口 |
 | `STT_BIND` | `127.0.0.1` | 监听地址（容器内用 `0.0.0.0`） |
 | `STT_DICT_CACHE` | `64` | 按需加载的 LRU 容量（分组数） |
-| `STT_DEFAULT_GROUPS` | — | 请求未带 `groups` 时使用的分组 |
 | `STT_DEFAULT_GROUPS` | 空 | 请求既不带 `groups` 也不带分组时的默认分组（逗号分隔）；留空 = 不启用词典 |
 | `STT_PROMPT` | 内置中文提示词 | 基础领域提示词 |
 | `STT_LOCK` | `/tmp/stt-gpu-server.lock` | 单实例文件锁 |
@@ -364,9 +363,33 @@ Vulkan 不需要 kernel 编译缓存，因此不设 `/cache` 卷。
 | `STT_SILK_RATE` | `24000` | silk 解码器输出的原始采样率 |
 | `STT_MAX_DURATION` | `300` | 单次音频秒数上限，超出返回 400 |
 | `STT_LOG` | `info` | `debug` / `info` / `warn` / `error` |
+| `STT_LOG_FILE` | `$STT_DATA_DIR/logs/stt.log` | 日志文件；`off`/`none`/`-` = 只写 stdout |
+| `STT_LOG_MAX_SIZE` | `10485760`（10 MiB） | 单个日志文件上限，超过即滚动 |
+| `STT_LOG_MAX_BACKUPS` | `5` | 滚动保留的历史文件份数 |
+| `STT_LOG_MAX_AGE` | `7` | 历史文件保留天数 |
 
 **设备切换原则**：不区分镜像 tag。同一个镜像，`-e STT_DEVICE=CPU` 即可在无核显机器上跑。
 启动时先枚举 ggml 设备：指定 `GPU` 却只有 CPU 设备 → 启动失败并打印可用设备列表，绝不降级（R3）。
+
+### 6.1 日志落盘与滚动
+
+一个实例持续服务，日志不能无限长；同时容器场景下 `docker logs` / `kubectl logs`
+仍是主要排障入口。所以**两处都写**：
+
+```
+slog(TextHandler) -> io.MultiWriter(os.Stdout, rotatingFileWriter)
+```
+
+- 默认写入 `$STT_DATA_DIR/logs/stt.log`，与模型、词典同在一个卷里，不额外挂载
+- 切换时把当前文件重命名为 `stt.log.20060102T150405.000`，再新建 `stt.log` 继续写
+- 清理规则：先按 `STT_LOG_MAX_AGE` 删超期备份，再按 `STT_LOG_MAX_BACKUPS` 只留最新的 N 份
+- `STT_LOG_FILE=off|none|-|stdout` → 只写 stdout（适合交给外部日志采集器）
+- 日志目录自动 `MkdirAll`；文件打不开时**不阻断启动**，回落为只写 stdout 并在 stderr 警告
+- 启动日志会打印生效的 `data_dir` 与 `log_file`，排障时先确认这两行
+- 致命错误（模型缺失、设备不匹配、端口占用）同时打到 stderr 与日志文件，
+  保证容器退出后仍能在卷里看到原因
+
+零第三方依赖：`internal/logging` 用标准库实现，约 150 行。
 
 ---
 

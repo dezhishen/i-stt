@@ -73,11 +73,6 @@ func (c *lru) remove(name string) bool {
 	return true
 }
 
-func (c *lru) has(name string) bool {
-	_, ok := c.items[name]
-	return ok
-}
-
 func (c *lru) len() int { return c.ll.Len() }
 
 // names 返回当前缓存中的分组名（已排序，便于稳定输出）。

@@ -53,6 +53,9 @@ jobs:
               -o "${out}" ./cmd/sttctl
           done
           cd ../../dist
+          # 发布产物也是分发行为：随二进制带上本体与第三方许可声明
+          cp ../LICENSE ./LICENSE
+          cp ../THIRD_PARTY_NOTICES.md ./THIRD_PARTY_NOTICES.md
           sha256sum sttctl-* > checksums.txt
           cat checksums.txt
 

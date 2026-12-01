@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -22,6 +23,7 @@ import (
 	"github.com/dezhishen/i-stt/internal/config"
 	"github.com/dezhishen/i-stt/internal/dict"
 	"github.com/dezhishen/i-stt/internal/instance"
+	"github.com/dezhishen/i-stt/internal/logging"
 )
 
 // version 由 -ldflags "-X main.version=..." 注入。
@@ -34,16 +36,36 @@ func main() {
 	}
 }
 
-func run() error {
+func run() (err error) {
 	cfg, err := config.Load()
 	if err != nil {
 		return err
 	}
-	log := newLogger(cfg.LogLevel)
+
+	// 日志：同时写 stdout（docker logs 可用）与滚动文件（落盘 + 自动清理）
+	writer := io.Writer(os.Stdout)
+	logFile := ""
+	if !logDisabled(cfg.LogFile) {
+		rw, ferr := logging.NewRotatingFileWriter(cfg.LogFile, cfg.LogMaxSize, cfg.LogMaxBackup, cfg.LogMaxAge)
+		if ferr != nil {
+			fmt.Fprintf(os.Stderr, "stt: 日志文件不可用，仅写 stdout: %v\n", ferr)
+		} else {
+			defer rw.Close()
+			writer = io.MultiWriter(os.Stdout, rw)
+			logFile = rw.Path()
+		}
+	}
+	log := newLogger(writer, cfg.LogLevel)
 	slog.SetDefault(log)
+	defer func() {
+		if err != nil {
+			log.Error("服务异常退出", "err", err)
+		}
+	}()
 
 	log.Info("启动 stt 服务", "version", version,
-		"device", cfg.Device, "bind", cfg.DialAddress(), "threads", cfg.Threads)
+		"device", cfg.Device, "bind", cfg.DialAddress(), "threads", cfg.Threads,
+		"data_dir", cfg.DataDir, "log_file", logFile)
 
 	// 1) 单实例锁：必须在加载模型之前拿到
 	release, err := instance.Acquire(cfg.LockPath)
@@ -157,7 +179,7 @@ func run() error {
 	return nil
 }
 
-func newLogger(level string) *slog.Logger {
+func newLogger(w io.Writer, level string) *slog.Logger {
 	var lv slog.Level
 	switch strings.ToLower(level) {
 	case "debug":
@@ -169,5 +191,14 @@ func newLogger(level string) *slog.Logger {
 	default:
 		lv = slog.LevelInfo
 	}
-	return slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: lv}))
+	return slog.New(slog.NewTextHandler(w, &slog.HandlerOptions{Level: lv}))
+}
+
+// logDisabled 支持把 STT_LOG_FILE 设成 off/none/- 来只写 stdout。
+func logDisabled(path string) bool {
+	switch strings.ToLower(strings.TrimSpace(path)) {
+	case "", "off", "none", "-", "stdout":
+		return true
+	}
+	return false
 }

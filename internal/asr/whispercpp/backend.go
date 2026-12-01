@@ -74,8 +74,8 @@ func deviceTypeName(t int) string {
 	}
 }
 
-// Devices 枚举当前二进制可见的 ggml 计算设备。
-func Devices() []asr.DeviceDesc {
+// devices 枚举当前二进制可见的 ggml 计算设备。
+func devices() []asr.DeviceDesc {
 	n := int(C.stt_device_count())
 	out := make([]asr.DeviceDesc, 0, n)
 	for i := 0; i < n; i++ {
@@ -89,8 +89,8 @@ func Devices() []asr.DeviceDesc {
 	return out
 }
 
-// SystemInfo 返回 whisper 自己报告的编译/设备信息，用于启动日志留证。
-func SystemInfo() string { return strings.TrimSpace(C.GoString(C.stt_system_info())) }
+// sysInfo 返回 whisper 自己报告的编译/设备信息，用于启动日志留证。
+func sysInfo() string { return strings.TrimSpace(C.GoString(C.stt_system_info())) }
 
 // backendName 是后端描述，用于 /health 与日志。
 const backendName = "whisper.cpp (Vulkan)"
@@ -105,23 +105,30 @@ type Backend struct {
 	closed bool
 }
 
-// New 加载模型。设备不可用时返回 asr.ErrUnavailable，不做降级。
-func New(cfg Config) (asr.Backend, error) {
+// init 把对外 API 的实现换成真正的 cgo 后端（whispercpp.go 里默认是桩）。
+func init() {
+	newBackend = newBackendImpl
+	listDevices = devices
+	systemInfo = sysInfo
+}
+
+// newBackendImpl 加载模型。设备不可用时返回 asr.ErrUnavailable，不做降级。
+func newBackendImpl(cfg Config) (asr.Backend, error) {
 	if cfg.ModelPath == "" {
 		return nil, fmt.Errorf("%w: 未指定模型路径", asr.ErrUnavailable)
 	}
 
-	devices := Devices()
+	found := devices()
 	if cfg.UseGPU {
 		var gpus []asr.DeviceDesc
-		for _, d := range devices {
+		for _, d := range found {
 			if d.Type == "GPU" {
 				gpus = append(gpus, d)
 			}
 		}
 		if len(gpus) == 0 {
 			return nil, fmt.Errorf("%w: STT_DEVICE=%s 要求 GPU，但可用设备只有 %v（不会降级到 CPU）",
-				asr.ErrUnavailable, cfg.DeviceLabel, devices)
+				asr.ErrUnavailable, cfg.DeviceLabel, found)
 		}
 		if cfg.GPUIndex >= len(gpus) {
 			return nil, fmt.Errorf("%w: 请求 GPU.%d，但只有 %d 个 GPU 设备: %v",

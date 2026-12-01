@@ -52,10 +52,14 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=go-build /out/stt /usr/local/bin/stt
 COPY --from=silk-build /out/silk_v3_decoder /usr/local/bin/silk_v3_decoder
 
+# 镜像就是分发行为：MIT 与第三方许可要求随二进制附带声明
+COPY LICENSE THIRD_PARTY_NOTICES.md /usr/share/doc/i-stt/
+
 # 设备靠环境变量切换，只有一份镜像（R8）。
 # 目录结构不暴露成配置：所有落盘内容固定挂在 STT_DATA_DIR 下
 #   /data/models/   ggml 模型
 #   /data/dict/     common.json + groups/*.json
+#   /data/logs/     stt.log 及其滚动归档
 ENV STT_DATA_DIR=/data \
     STT_MODEL=ggml-small.bin \
     STT_DEVICE=GPU \

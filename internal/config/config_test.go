@@ -4,11 +4,13 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func TestDefaults(t *testing.T) {
 	for _, k := range []string{"STT_DATA_DIR", "STT_MODEL", "STT_MODEL_DIR", "STT_DEVICE",
-		"STT_PORT", "STT_BIND", "STT_DICT", "STT_PROMPT", "STT_LOCK", "STT_THREADS"} {
+		"STT_PORT", "STT_BIND", "STT_DICT", "STT_PROMPT", "STT_LOCK", "STT_THREADS",
+		"STT_LOG", "STT_LOG_FILE", "STT_LOG_MAX_SIZE", "STT_LOG_MAX_BACKUPS", "STT_LOG_MAX_AGE"} {
 		t.Setenv(k, "")
 	}
 	c, err := Load()
@@ -35,6 +37,41 @@ func TestDefaults(t *testing.T) {
 	}
 	if c.SilkRate != 24000 || c.MaxDuration.Seconds() != 300 {
 		t.Fatalf("音频默认值不对: rate=%d max=%s", c.SilkRate, c.MaxDuration)
+	}
+	if c.LogLevel != "info" {
+		t.Fatalf("LogLevel = %q", c.LogLevel)
+	}
+	if want := filepath.Join("/data", "logs", "stt.log"); c.LogFile != want {
+		t.Fatalf("LogFile = %q, want %q", c.LogFile, want)
+	}
+	if c.LogMaxSize != 10<<20 || c.LogMaxBackup != 5 || c.LogMaxAge != 7*24*time.Hour {
+		t.Fatalf("日志滚动默认值不对: size=%d backups=%d age=%s",
+			c.LogMaxSize, c.LogMaxBackup, c.LogMaxAge)
+	}
+}
+
+func TestLogOverrides(t *testing.T) {
+	t.Setenv("STT_LOG_FILE", "off")
+	t.Setenv("STT_LOG_MAX_SIZE", "1048576")
+	t.Setenv("STT_LOG_MAX_BACKUPS", "2")
+	t.Setenv("STT_LOG_MAX_AGE", "1")
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.LogFile != "off" {
+		t.Fatalf("LogFile = %q", c.LogFile)
+	}
+	if c.LogMaxSize != 1<<20 || c.LogMaxBackup != 2 || c.LogMaxAge != 24*time.Hour {
+		t.Fatalf("日志滚动覆盖值不对: size=%d backups=%d age=%s",
+			c.LogMaxSize, c.LogMaxBackup, c.LogMaxAge)
+	}
+}
+
+func TestLoadRejectsBadLogSize(t *testing.T) {
+	t.Setenv("STT_LOG_MAX_SIZE", "0")
+	if _, err := Load(); err == nil {
+		t.Fatal("STT_LOG_MAX_SIZE=0 应该报错")
 	}
 }
 
