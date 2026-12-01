@@ -119,6 +119,27 @@ sttctl dict import --file dict.json    # 恢复；默认 merge，--mode replace 
 - `replace` → 对结果做确定性字符串替换，只处理"已经观察到的固定错字"
 - 写入立即生效，无需重启服务
 
+## 服务端配置（环境变量）
+
+服务端**没有配置文件**，所有开关都是环境变量，改完重启容器生效（词典除外：文件改完按 mtime 热加载）。
+
+和"转不出字 / 不准 / 太慢"直接相关的几个：
+
+| 变量 | 默认 | 什么时候动它 |
+|---|---|---|
+| `STT_DEVICE` | `GPU` | 无核显机器上跑 → `CPU`。指定 GPU 却没有 GPU 设备时**启动直接失败**，不静默降级 |
+| `STT_MODEL_AUTO_DOWNLOAD` | `true` | 启动时模型缺失/损坏自动下载；完全离线部署时设 `0` |
+| `STT_AUDIO_CTX` | `0`（自适应） | 短音频延迟高 → 保持 `0`（按音频长度收窄 encoder 窗口）；只有在需要复现 30s 窗口行为时才设 `1500` |
+| `STT_TEMPERATURE_INC` | `0` | 延迟忽高忽低（偶发几十秒）时先确认它是 `0`；`0.2` 会触发 whisper 的多轮重试 |
+| `STT_RETRY_TEMPERATURE` | `0` | 重复循环的重解温度，默认关闭（靠折叠兜底）。打开 = **多跑一整遍解码**，实测 1.2s 音频 0.75s → 4.2s |
+| `STT_MIN_SPEECH_SECONDS` | `1.2` | 短语音被识别成空 → 它控制"拼接补足到多长"，`0` = 不拼接 |
+| `STT_MIN_VOICED_SECONDS` | `0.3` | 有效语音（时长 × 有声比例）低于它就返回空。返回空但人确实在说话 → 调小 |
+| `STT_NO_SPEECH_THOLD` | `0.6` | **不要为短语音放宽**：放宽换来的是把噪音转成幻觉文本 |
+| `STT_MAX_UPLOAD` | 32 MiB | `--file` 报 413 时调大 |
+| `STT_LOG` / `STT_LOG_FILE` | `info` / `$STT_DATA_DIR/logs/stt.log` | 查延迟细节用 `STT_LOG=debug`（会打印 whisper 时间统计）；`off` = 只写 stdout |
+
+完整表格见 `DESIGN.md` §6，不要在这里另记一份默认值。
+
 ## 排错顺序
 
 1. `sttctl health` 失败 → 容器没起 / 端口不对 / `STT_BIND` 不是 `0.0.0.0`
@@ -126,6 +147,11 @@ sttctl dict import --file dict.json    # 恢复；默认 merge，--mode replace 
 3. `sttctl version` 两个版本不一致 → 先 `sttctl upgrade`
 4. 转写慢 → 看 `sttctl transcribe --json` 里的 `device`；silk 请求还依赖服务端 `silk_v3_decoder`
 5. 错字多 → `sttctl dict put` 加词/加替换，**不要**换模型
+6. 偶发几十秒才返回 → 确认 `STT_TEMPERATURE_INC=0`、`STT_BEST_OF=1`、`STT_RETRY_TEMPERATURE=0`
+7. 返回空文本 → 日志 `有效语音过短，直接返回空` 说明有效语音低于 `STT_MIN_VOICED_SECONDS`，属预期；
+   日志 `音频有语音但模型没有输出` 说明确实有语音被吞了 → 调 `STT_MIN_SPEECH_SECONDS` 或换更大模型
+8. 整段重复 → `STT_LOG=debug` 看有没有 `输出循环，已精确折叠` / `已近似折叠`；
+   一条都没有说明重复没被检出，可临时开 `STT_RETRY_TEMPERATURE=0.4`（延迟翻倍）
 
 ## 不要做的事
 
