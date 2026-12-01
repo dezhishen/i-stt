@@ -12,7 +12,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-DEST_DIR="${STT_MODELS_DIR:-$ROOT/data/models}"
+DEST_DIR="${STT_DATA_DIR:-$ROOT/data}/models"
 NAME="ggml-small.bin"
 URL="${STT_MODEL_URL:-}"
 SHA256="${STT_MODEL_SHA256:-}"

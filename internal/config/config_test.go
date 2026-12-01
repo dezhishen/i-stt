@@ -7,7 +7,7 @@ import (
 )
 
 func TestDefaults(t *testing.T) {
-	for _, k := range []string{"STT_MODELS_DIR", "STT_MODEL", "STT_MODEL_DIR", "STT_DEVICE",
+	for _, k := range []string{"STT_DATA_DIR", "STT_MODEL", "STT_MODEL_DIR", "STT_DEVICE",
 		"STT_PORT", "STT_BIND", "STT_DICT", "STT_PROMPT", "STT_LOCK", "STT_THREADS"} {
 		t.Setenv(k, "")
 	}
@@ -15,14 +15,20 @@ func TestDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.ModelsDir != "/data/models" || c.Device != "GPU" || c.Port != "8788" || c.Bind != "127.0.0.1" {
+	if c.DataDir != "/data" || c.Device != "GPU" || c.Port != "8788" || c.Bind != "127.0.0.1" {
 		t.Fatalf("默认值不对: %+v", c)
 	}
-	if c.Dict != filepath.Join("/data/dict", "stt-dict.json") {
-		t.Fatalf("Dict = %q", c.Dict)
+	if c.ModelsDir() != filepath.Join("/data", "models") {
+		t.Fatalf("ModelsDir = %q", c.ModelsDir())
 	}
-	if c.DictDir != "/data/dict" || c.DictCache != 64 {
-		t.Fatalf("词典配置不对: dir=%q cache=%d", c.DictDir, c.DictCache)
+	if c.DictDir() != filepath.Join("/data", "dict") {
+		t.Fatalf("DictDir = %q", c.DictDir())
+	}
+	if c.LegacyDictPath() != filepath.Join("/data", "dict", "stt-dict.json") {
+		t.Fatalf("LegacyDictPath = %q", c.LegacyDictPath())
+	}
+	if c.DictCache != 64 {
+		t.Fatalf("DictCache = %d", c.DictCache)
 	}
 	if c.LockPath != "/tmp/stt-gpu-server.lock" {
 		t.Fatalf("LockPath = %q", c.LockPath)
@@ -68,33 +74,37 @@ func TestParseDevice(t *testing.T) {
 }
 
 func TestResolveModelPathPrecedence(t *testing.T) {
-	dir := t.TempDir()
-	model := filepath.Join(dir, "ggml-tiny.bin")
+	dataDir := t.TempDir()
+	modelsDir := filepath.Join(dataDir, "models")
+	if err := os.MkdirAll(modelsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	model := filepath.Join(modelsDir, "ggml-tiny.bin")
 	if err := os.WriteFile(model, []byte("ggml"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
 	// STT_MODEL_DIR 优先
-	c := &Config{ModelsDir: t.TempDir(), Model: "nope.bin", ModelDir: model}
+	c := &Config{DataDir: t.TempDir(), Model: "nope.bin", ModelDir: model}
 	got, err := c.ResolveModelPath()
 	if err != nil || got != model {
 		t.Fatalf("got %q err %v", got, err)
 	}
 
-	// 退化到 ModelsDir/Model
-	c = &Config{ModelsDir: dir, Model: "ggml-tiny.bin"}
+	// 默认布局：$STT_DATA_DIR/models/<STT_MODEL>
+	c = &Config{DataDir: dataDir, Model: "ggml-tiny.bin"}
 	if got, err = c.ResolveModelPath(); err != nil || got != model {
 		t.Fatalf("got %q err %v", got, err)
 	}
 
 	// 目录形式：唯一模型文件
-	c = &Config{ModelDir: dir}
+	c = &Config{ModelDir: modelsDir}
 	if got, err = c.ResolveModelPath(); err != nil || got != model {
 		t.Fatalf("目录形式 got %q err %v", got, err)
 	}
 
 	// 不存在
-	c = &Config{ModelsDir: dir, Model: "missing.bin"}
+	c = &Config{DataDir: dataDir, Model: "missing.bin"}
 	if _, err = c.ResolveModelPath(); err == nil {
 		t.Fatal("期望报告模型不存在")
 	}

@@ -19,10 +19,12 @@ const defaultPrompt = "以下是普通话的句子，请转写为简体中文。
 
 // Config 是服务的完整运行期配置。
 type Config struct {
+	// 数据目录：所有落盘内容固定在它下面，不再拿目录结构当配置项
+	DataDir string // STT_DATA_DIR，默认 /data
+
 	// 模型
-	ModelsDir string // STT_MODELS_DIR
-	Model     string // STT_MODEL
-	ModelDir  string // STT_MODEL_DIR（绝对路径，优先级最高）
+	Model     string // STT_MODEL（默认 ggml-small.bin）
+	ModelDir  string // STT_MODEL_DIR（高级：直接指定模型文件绝对路径）
 	ModelPath string // 解析后的模型文件绝对路径
 
 	// 推理
@@ -34,8 +36,6 @@ type Config struct {
 	Port string // STT_PORT
 
 	// 词典
-	DictDir   string // STT_DICT_DIR：分组文件目录（一组成员一个文件）
-	Dict      string // STT_DICT：v1 单文件词典，存在时一次性迁移
 	DictCache int    // STT_DICT_CACHE：按需加载的 LRU 容量（分组数）
 	Prompt    string // STT_PROMPT
 	// DefaultGroups 是请求既没带 groups 也没带 app 时使用的分组（STT_DEFAULT_GROUPS）。
@@ -58,20 +58,18 @@ type Config struct {
 // Load 从环境变量构建配置，不校验文件系统。
 func Load() (*Config, error) {
 	c := &Config{
-		ModelsDir:   env("STT_MODELS_DIR", "/data/models"),
+		DataDir:     env("STT_DATA_DIR", "/data"),
 		Model:       env("STT_MODEL", "ggml-small.bin"),
 		ModelDir:    env("STT_MODEL_DIR", ""),
 		Device:      strings.ToUpper(env("STT_DEVICE", "GPU")),
 		Bind:        env("STT_BIND", "127.0.0.1"),
 		Port:        env("STT_PORT", "8788"),
-		DictDir:     env("STT_DICT_DIR", "/data/dict"),
 		Prompt:      env("STT_PROMPT", defaultPrompt),
 		LockPath:    env("STT_LOCK", "/tmp/stt-gpu-server.lock"),
 		FFmpeg:      env("STT_FFMPEG", "ffmpeg"),
 		SilkDecoder: env("STT_SILK_DECODER", "silk_v3_decoder"),
 		LogLevel:    strings.ToLower(env("STT_LOG", "info")),
 	}
-	c.Dict = env("STT_DICT", filepath.Join(c.DictDir, "stt-dict.json"))
 	c.DefaultGroups = splitList(os.Getenv("STT_DEFAULT_GROUPS"))
 
 	var err error
@@ -111,12 +109,29 @@ func Load() (*Config, error) {
 	return c, nil
 }
 
-// ResolveModelPath 按 DESIGN.md §6 的优先级解析模型文件：
-// STT_MODEL_DIR > STT_MODELS_DIR/STT_MODEL。允许目标是目录（取其中唯一的模型文件）。
+// 固定布局：目录结构不是配置项，只在 STT_DATA_DIR 下按固定名字放置。
+const (
+	modelsSubdir = "models"
+	dictSubdir   = "dict"
+)
+
+// ModelsDir 返回模型目录：$STT_DATA_DIR/models。
+func (c *Config) ModelsDir() string { return filepath.Join(c.DataDir, modelsSubdir) }
+
+// DictDir 返回词典目录：$STT_DATA_DIR/dict。
+func (c *Config) DictDir() string { return filepath.Join(c.DataDir, dictSubdir) }
+
+// LegacyDictPath 是 v1 单文件词典的位置，存在时启动会自动迁移。
+func (c *Config) LegacyDictPath() string {
+	return filepath.Join(c.DictDir(), "stt-dict.json")
+}
+
+// ResolveModelPath 按以下优先级解析模型文件：
+// STT_MODEL_DIR > $STT_DATA_DIR/models/STT_MODEL。允许目标是目录（取其中唯一的模型文件）。
 func (c *Config) ResolveModelPath() (string, error) {
 	candidate := c.ModelDir
 	if candidate == "" {
-		candidate = filepath.Join(c.ModelsDir, c.Model)
+		candidate = filepath.Join(c.ModelsDir(), c.Model)
 	}
 	if !filepath.IsAbs(candidate) {
 		abs, err := filepath.Abs(candidate)
@@ -128,7 +143,7 @@ func (c *Config) ResolveModelPath() (string, error) {
 
 	st, err := os.Stat(candidate)
 	if err != nil {
-		return "", fmt.Errorf("config: 模型不存在: %s（检查 STT_MODEL_DIR / STT_MODELS_DIR+STT_MODEL）", candidate)
+		return "", fmt.Errorf("config: 模型不存在: %s（放到 $STT_DATA_DIR/models/ 下，或用 STT_MODEL_DIR 直接指定）", candidate)
 	}
 	if !st.IsDir() {
 		c.ModelPath = candidate

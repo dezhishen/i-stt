@@ -71,8 +71,8 @@ func run() error {
 
 	// 4) 词典（缺失/损坏都不阻断启动）
 	engine := dict.New(dict.Options{
-		Dir:        cfg.DictDir,
-		LegacyPath: cfg.Dict,
+		Dir:        cfg.DictDir(),
+		LegacyPath: cfg.LegacyDictPath(),
 		Capacity:   cfg.DictCache,
 		Log:        log,
 	})

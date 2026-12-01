@@ -52,15 +52,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=go-build /out/stt /usr/local/bin/stt
 COPY --from=silk-build /out/silk_v3_decoder /usr/local/bin/silk_v3_decoder
 
-# 设备靠环境变量切换，只有一份镜像（R8）
-ENV STT_MODELS_DIR=/data/models \
-    STT_MODEL_DIR= \
+# 设备靠环境变量切换，只有一份镜像（R8）。
+# 目录结构不暴露成配置：所有落盘内容固定挂在 STT_DATA_DIR 下
+#   /data/models/   ggml 模型
+#   /data/dict/     common.json + groups/*.json
+ENV STT_DATA_DIR=/data \
     STT_MODEL=ggml-small.bin \
     STT_DEVICE=GPU \
     STT_PORT=8788 \
     STT_BIND=0.0.0.0 \
-    STT_DICT_DIR=/data/dict \
-    STT_DICT=/data/dict/stt-dict.json \
     STT_LOCK=/tmp/stt-gpu-server.lock \
     STT_SILK_DECODER=/usr/local/bin/silk_v3_decoder
 

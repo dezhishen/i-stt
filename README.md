@@ -50,7 +50,7 @@ scripts/                     whisper.cpp / silk 解码器编译、上游崩溃�
 
 > 模型分发是唯一的外部风险：whisper.cpp 需要 `ggml-*.bin`，ModelScope 上没有、
 > HuggingFace 直连在国内常被阻断。`scripts/fetch-model.sh` 要求用 `--url` 指定可用源，
-> 或手动把模型放进 `$STT_MODELS_DIR`。
+> 或手动把模型放进 `$STT_DATA_DIR/models`。
 
 ## 构建
 
@@ -88,8 +88,7 @@ make sdk-test    # cd sdk/go && go test ./...
 sudo ./scripts/build-silk.sh --prefix /usr/local/bin
 
 # 3) 启动
-export STT_MODELS_DIR=$PWD/data/models
-export STT_DICT_DIR=$PWD/data/dict
+export STT_DATA_DIR=$PWD/data
 ./bin/stt
 ```
 
@@ -182,15 +181,13 @@ git tag v1.0.0 && git push origin v1.0.0   # 触发 Release 工作流
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `STT_MODELS_DIR` | `/data/models` | 模型根目录 |
-| `STT_MODEL` | `ggml-small.bin` | 模型文件名 |
-| `STT_MODEL_DIR` | — | 直接指定模型绝对路径（优先） |
+| `STT_DATA_DIR` | `/data` | 数据根目录；模型与词典固定在它下面 |
+| `STT_MODEL` | `ggml-small.bin` | 模型文件名（`$STT_DATA_DIR/models/`） |
+| `STT_MODEL_DIR` | — | 高级：直接指定模型文件绝对路径 |
 | `STT_DEVICE` | `GPU` | `GPU` / `GPU.N` / `CPU`；请求 GPU 但无 GPU 设备 → 启动失败 |
 | `STT_THREADS` | `min(4, NumCPU)` | whisper 线程数 |
 | `STT_PORT` | `8788` | 监听端口 |
 | `STT_BIND` | `127.0.0.1` | 监听地址（容器内 `0.0.0.0`） |
-| `STT_DICT_DIR` | `/data/dict` | 词典目录（`common.json` + `groups/*.json`） |
-| `STT_DICT` | `$STT_DICT_DIR/stt-dict.json` | v1 单文件词典，存在时启动自动迁移 |
 | `STT_DICT_CACHE` | `64` | 按需加载的 LRU 容量（分组数） |
 | `STT_DEFAULT_GROUPS` | — | 请求未带 `groups` 时使用的分组（逗号分隔） |
 | `STT_DEFAULT_GROUPS` | 空 | 请求不带 `groups` 时的默认分组（逗号分隔）；空 = 不启用词典 |

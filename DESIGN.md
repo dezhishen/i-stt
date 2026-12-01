@@ -243,12 +243,14 @@ Vulkan 不需要 kernel 编译缓存，因此不设 `/cache` 卷。
 **一组成员一个文件**，常用词单独一层：
 
 ```
-<STT_DICT_DIR>/             默认 /data/dict
-  common.json              常用词典：跨应用共享，始终生效
-  groups/
-    hermes-home.json       一个分组 = 一个应用 / 使用者
-    hermes-work.json
-    member-zhangsan.json
+<STT_DATA_DIR>/              默认 /data
+  models/                    模型（ggml-*.bin）
+  dict/
+    common.json              常用词典：跨应用共享，始终生效
+    groups/
+      hermes-home.json       一个分组 = 一个应用 / 使用者
+      hermes-work.json
+      member-zhangsan.json
 ```
 
 单个分组文件内容：
@@ -345,15 +347,13 @@ Vulkan 不需要 kernel 编译缓存，因此不设 `/cache` 卷。
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `STT_MODELS_DIR` | `/data/models` | 模型根目录 |
-| `STT_MODEL` | `ggml-small.bin` | 模型文件名（也接受目录，取其中唯一的 `.bin/.gguf`） |
-| `STT_MODEL_DIR` | — | 直接指定模型绝对路径（优先于上面两项） |
+| `STT_DATA_DIR` | `/data` | 数据根目录；模型与词典固定在它下面，**不单独配目录** |
+| `STT_MODEL` | `ggml-small.bin` | 模型文件名（`$STT_DATA_DIR/models/`） |
+| `STT_MODEL_DIR` | — | 高级：直接指定模型文件绝对路径 |
 | `STT_DEVICE` | `GPU` | 推理设备：`GPU` / `CPU` / `GPU.N` |
 | `STT_THREADS` | `min(4, NumCPU)` | whisper 线程数 |
 | `STT_PORT` | `8788` | 监听端口 |
 | `STT_BIND` | `127.0.0.1` | 监听地址（容器内用 `0.0.0.0`） |
-| `STT_DICT_DIR` | `/data/dict` | 词典目录（`common.json` + `groups/*.json`） |
-| `STT_DICT` | `$STT_DICT_DIR/stt-dict.json` | v1 单文件词典，存在时启动自动迁移 |
 | `STT_DICT_CACHE` | `64` | 按需加载的 LRU 容量（分组数） |
 | `STT_DEFAULT_GROUPS` | — | 请求未带 `groups` 时使用的分组 |
 | `STT_DEFAULT_GROUPS` | 空 | 请求既不带 `groups` 也不带分组时的默认分组（逗号分隔）；留空 = 不启用词典 |
@@ -404,7 +404,7 @@ Vulkan 不需要 kernel 编译缓存，因此不设 `/cache` 卷。
 | ModelScope | API 可用（`https://modelscope.cn/api/v1/models/{repo}/repo?Revision=master&FilePath={file}`），但**没有** whisper.cpp 需要的 `ggml-*.bin`（实测多个候选仓库 404） |
 
 因此 `scripts/fetch-model.sh` 不内置"猜测"的候选源：必须用 `--url` 指定可用直链，
-或手动把模型放进 `$STT_MODELS_DIR`。脚本仍负责幂等、magic 校验与原子落盘。
+或手动把模型放进 `$STT_DATA_DIR/models`。脚本仍负责幂等、magic 校验与原子落盘。
 
 > 这是本项目唯一无法在代码侧消除的外部依赖风险。
 
@@ -713,7 +713,7 @@ sttctl health               # 服务是否就绪、device 是不是 GPU
 | 客户端 14–31s | 传了相对路径 → 服务 400 | 客户端必须传绝对路径 |
 | `hf-mirror` 下载 SSL 断 | 302 回 huggingface.co，CDN 被阻断 | 改用 `--url` 指定可用源 |
 | ModelScope 上找不到 `ggml-*.bin` | 该站没有 whisper.cpp 格式模型 | 手动放置或用 `--url` |
-| 同一模型出现两份 | 两个根目录各下一份 | 统一 `$STT_MODELS_DIR`，下载前校验 |
+| 同一模型出现两份 | 两个根目录各下一份 | 统一放 `$STT_DATA_DIR/models`，下载前校验 |
 
 ---
 
