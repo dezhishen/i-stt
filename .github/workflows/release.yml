@@ -59,6 +59,26 @@ jobs:
           sha256sum sttctl-* > checksums.txt
           cat checksums.txt
 
+      # 正式版上线时顺手清掉同版本的预发布（如发 v0.0.1 就删 v0.0.1-rc1）。
+      # 留着它们只会让 /releases/latest 和 sttctl upgrade 产生歧义。
+      - name: 清理同版本预发布
+        if: ${{ !contains(github.ref_name, '-') }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -eu
+          stale="$(gh release list --limit 100 --json tagName,isPrerelease \
+            --jq ".[] | select(.isPrerelease) | .tagName | select(startswith(\"${TAG}-\"))")"
+          if [ -z "${stale}" ]; then
+            echo "没有需要清理的预发布"
+            exit 0
+          fi
+          for old in ${stale}; do
+            echo "==> 删除旧预发布 ${old}"
+            gh release delete "${old}" --yes --cleanup-tag
+          done
+
       - name: 发布 release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
