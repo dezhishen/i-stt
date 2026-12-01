@@ -4,7 +4,7 @@
 # 用法：
 #   scripts/fetch-model.sh                      # 用默认候选源下载 ggml-small.bin
 #   scripts/fetch-model.sh --url <URL> [--sha256 <HASH>]
-#   scripts/fetch-model.sh --name ggml-base.bin --dir ./models
+#   scripts/fetch-model.sh --name ggml-base.bin --dir ./data/models
 #
 # 幂等性：目标文件存在、magic 正确、（给了 --sha256 时）校验通过 → 直接跳过。
 # 完整性：先下到 .part，校验通过后才 rename，避免半截文件被当成"已存在"。
@@ -12,7 +12,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-DEST_DIR="${STT_MODELS_DIR:-$ROOT/models}"
+DEST_DIR="${STT_MODELS_DIR:-$ROOT/data/models}"
 NAME="ggml-small.bin"
 URL="${STT_MODEL_URL:-}"
 SHA256="${STT_MODEL_SHA256:-}"

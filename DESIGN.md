@@ -63,12 +63,12 @@ Hermes（个人 AI 助手）通过微信/QQ/Telegram 接收语音消息。语音
 `sttctl` 只是 SDK 的薄封装：调用方、外部词典维护程序、CLI 全部走同一套 HTTP 契约，
 不引入第二种协议。
 
-两个挂载点：
+两个挂载点合为一个卷，统一在 `/data` 下：
 
 | 容器路径 | 内容 | 是否必需 |
 |---|---|---|
-| `/models` | `ggml-*.bin` 模型（可多模型共存） | 必需 |
-| `/dict` | 词典 JSON（外部维护） | 必需 |
+| `/data/models` | `ggml-*.bin` 模型（可多模型共存） | 必需 |
+| `/data/dict` | 词典（`common.json` + `groups/*.json`） | 必需 |
 
 Vulkan 不需要 kernel 编译缓存，因此不设 `/cache` 卷。
 
@@ -90,7 +90,7 @@ Vulkan 不需要 kernel 编译缓存，因此不设 `/cache` 卷。
 {
   "ok": true,
   "device": "GPU",
-  "model": "/models/ggml-small.bin",
+  "model": "/data/models/ggml-small.bin",
   "version": "v1.0.0"
 }
 ```
@@ -243,7 +243,7 @@ Vulkan 不需要 kernel 编译缓存，因此不设 `/cache` 卷。
 **一组成员一个文件**，常用词单独一层：
 
 ```
-<STT_DICT_DIR>/            默认 /dict
+<STT_DICT_DIR>/             默认 /data/dict
   common.json              常用词典：跨应用共享，始终生效
   groups/
     hermes-home.json       一个分组 = 一个应用 / 使用者
@@ -345,15 +345,15 @@ Vulkan 不需要 kernel 编译缓存，因此不设 `/cache` 卷。
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `STT_MODELS_DIR` | `/models` | 模型根目录 |
+| `STT_MODELS_DIR` | `/data/models` | 模型根目录 |
 | `STT_MODEL` | `ggml-small.bin` | 模型文件名（也接受目录，取其中唯一的 `.bin/.gguf`） |
 | `STT_MODEL_DIR` | — | 直接指定模型绝对路径（优先于上面两项） |
 | `STT_DEVICE` | `GPU` | 推理设备：`GPU` / `CPU` / `GPU.N` |
 | `STT_THREADS` | `min(4, NumCPU)` | whisper 线程数 |
 | `STT_PORT` | `8788` | 监听端口 |
 | `STT_BIND` | `127.0.0.1` | 监听地址（容器内用 `0.0.0.0`） |
-| `STT_DICT_DIR` | `/dict` | 词典目录（`common.json` + `groups/*.json`） |
-| `STT_DICT` | `$STT_MODELS_DIR/stt-dict.json` | v1 单文件词典，存在时启动自动迁移 |
+| `STT_DICT_DIR` | `/data/dict` | 词典目录（`common.json` + `groups/*.json`） |
+| `STT_DICT` | `$STT_DICT_DIR/stt-dict.json` | v1 单文件词典，存在时启动自动迁移 |
 | `STT_DICT_CACHE` | `64` | 按需加载的 LRU 容量（分组数） |
 | `STT_DEFAULT_GROUPS` | — | 请求未带 `groups` 时使用的分组 |
 | `STT_DEFAULT_GROUPS` | 空 | 请求既不带 `groups` 也不带分组时的默认分组（逗号分隔）；留空 = 不启用词典 |
@@ -375,18 +375,21 @@ Vulkan 不需要 kernel 编译缓存，因此不设 `/cache` 卷。
 ### 7.1 目录布局
 
 ```
-/models/
-  ggml-small.bin             当前推荐（whisper.cpp 格式）
-  ggml-base.bin
-  ggml-small-q5_1.bin        量化版，省内存
-  stt-dict.json              词典
+/data/
+  models/
+    ggml-small.bin           当前推荐（whisper.cpp 格式）
+    ggml-base.bin
+    ggml-small-q5_1.bin      量化版，省内存
+  dict/
+    common.json              常用词典
+    groups/one-file-per-app  分组文件
 ```
 
 模型必须是 whisper.cpp 能加载的 `ggml-*.bin` / `*.gguf`。
 
 ### 7.2 不重复下载
 
-- 所有容器共用同一个 `/models` 卷
+- 所有容器共用同一个 `/data` 卷
 - 下载脚本幂等：目标存在且（给了 sha256 时）校验通过 → 跳过
 - 没给校验值时至少检查文件头 magic（`ggml` / `ggmf` / `ggjt` / `GGUF`），不能只看"文件存在"
 - 先下到 `.part`，校验通过后再 rename，避免半截文件被当成已完成
@@ -431,7 +434,7 @@ Vulkan 不需要 kernel 编译缓存，因此不设 `/cache` 卷。
 docker run -d --name stt --restart=always \
   --device /dev/dri \
   --group-add "$(stat -c '%g' /dev/dri/render* | head -n1)" \
-  -v ./models:/models -v ./dict:/dict \
+  -v ./data:/data \
   -p 127.0.0.1:8788:8788 i-stt:latest
 ```
 

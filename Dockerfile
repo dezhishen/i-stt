@@ -53,19 +53,19 @@ COPY --from=go-build /out/stt /usr/local/bin/stt
 COPY --from=silk-build /out/silk_v3_decoder /usr/local/bin/silk_v3_decoder
 
 # 设备靠环境变量切换，只有一份镜像（R8）
-ENV STT_MODELS_DIR=/models \
+ENV STT_MODELS_DIR=/data/models \
     STT_MODEL_DIR= \
     STT_MODEL=ggml-small.bin \
     STT_DEVICE=GPU \
     STT_PORT=8788 \
     STT_BIND=0.0.0.0 \
-    STT_DICT_DIR=/dict \
-    STT_DICT=/dict/stt-dict.json \
+    STT_DICT_DIR=/data/dict \
+    STT_DICT=/data/dict/stt-dict.json \
     STT_LOCK=/tmp/stt-gpu-server.lock \
     STT_SILK_DECODER=/usr/local/bin/silk_v3_decoder
 
-# 模型与词典不烤进镜像（DESIGN.md §7）
-VOLUME ["/models", "/dict"]
+# 模型与词典不烤进镜像（DESIGN.md §7），统一挂载 /data
+VOLUME ["/data"]
 
 EXPOSE 8788
 

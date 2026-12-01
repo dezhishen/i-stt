@@ -1,7 +1,6 @@
 # 只排除仓库根目录下的构建产物与运行时数据（锚定 "/"，避免误伤 internal/dict 等源码目录）
 /third_party/
-/models/
-/dict/
+/data/
 /bin/
 *.silk
 *.pcm

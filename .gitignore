@@ -3,8 +3,7 @@
 # 同名目录，曾经因此把 internal/dict/ 一起忽略掉，导致 CI / Docker 编译失败。
 /third_party/
 /bin/
-/models/
-/dict/
+/data/
 
 *.silk
 *.pcm

@@ -81,15 +81,15 @@ make sdk-test    # cd sdk/go && go test ./...
 ## 运行
 
 ```bash
-# 1) 模型（幂等；也可手动放到 ./models）
-./scripts/fetch-model.sh --dir ./models
+# 1) 模型（幂等；也可手动放到 ./data/models）
+./scripts/fetch-model.sh --dir ./data/models
 
 # 2) silk 解码器（微信语音必需）
 sudo ./scripts/build-silk.sh --prefix /usr/local/bin
 
 # 3) 启动
-export STT_MODELS_DIR=$PWD/models
-export STT_DICT_DIR=$PWD/dict
+export STT_MODELS_DIR=$PWD/data/models
+export STT_DICT_DIR=$PWD/data/dict
 ./bin/stt
 ```
 
@@ -100,12 +100,12 @@ docker build -t i-stt:latest .
 docker run -d --name i-stt --restart=always \
   --device /dev/dri \
   --group-add "$(stat -c '%g' /dev/dri/render* | head -n1)" \
-  -v "$PWD/models:/models" -v "$PWD/dict:/dict" \
+  -v "$PWD/data:/data" \
   -p 127.0.0.1:8788:8788 i-stt:latest
 
 # 无核显机器
-docker run -d --name i-stt -e STT_DEVICE=CPU -v "$PWD/models:/models" \
-  -v "$PWD/dict:/dict" -p 127.0.0.1:8788:8788 i-stt:latest
+docker run -d --name i-stt -e STT_DEVICE=CPU -v "$PWD/data:/data" \
+  -p 127.0.0.1:8788:8788 i-stt:latest
 ```
 
 镜像只有在打 tag 时才发布带版本号的名字，`main` 分支只有滚动的 `dev`：
@@ -126,7 +126,7 @@ make cli && sudo make install-cli     # 或 go install .../sdk/go/cmd/sttctl@lat
 
 sttctl health
 # ok=true device=GPU version=v1.0.0
-# model=/models/ggml-small.bin
+# model=/data/models/ggml-small.bin
 
 sttctl transcribe /data/test.wav --group home
 # 关闭主卧的空调
@@ -182,15 +182,15 @@ git tag v1.0.0 && git push origin v1.0.0   # 触发 Release 工作流
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `STT_MODELS_DIR` | `/models` | 模型根目录 |
+| `STT_MODELS_DIR` | `/data/models` | 模型根目录 |
 | `STT_MODEL` | `ggml-small.bin` | 模型文件名 |
 | `STT_MODEL_DIR` | — | 直接指定模型绝对路径（优先） |
 | `STT_DEVICE` | `GPU` | `GPU` / `GPU.N` / `CPU`；请求 GPU 但无 GPU 设备 → 启动失败 |
 | `STT_THREADS` | `min(4, NumCPU)` | whisper 线程数 |
 | `STT_PORT` | `8788` | 监听端口 |
 | `STT_BIND` | `127.0.0.1` | 监听地址（容器内 `0.0.0.0`） |
-| `STT_DICT_DIR` | `/dict` | 词典目录（`common.json` + `groups/*.json`） |
-| `STT_DICT` | `$STT_MODELS_DIR/stt-dict.json` | v1 单文件词典，存在时启动自动迁移 |
+| `STT_DICT_DIR` | `/data/dict` | 词典目录（`common.json` + `groups/*.json`） |
+| `STT_DICT` | `$STT_DICT_DIR/stt-dict.json` | v1 单文件词典，存在时启动自动迁移 |
 | `STT_DICT_CACHE` | `64` | 按需加载的 LRU 容量（分组数） |
 | `STT_DEFAULT_GROUPS` | — | 请求未带 `groups` 时使用的分组（逗号分隔） |
 | `STT_DEFAULT_GROUPS` | 空 | 请求不带 `groups` 时的默认分组（逗号分隔）；空 = 不启用词典 |

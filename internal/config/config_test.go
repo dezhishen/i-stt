@@ -15,13 +15,13 @@ func TestDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.ModelsDir != "/models" || c.Device != "GPU" || c.Port != "8788" || c.Bind != "127.0.0.1" {
+	if c.ModelsDir != "/data/models" || c.Device != "GPU" || c.Port != "8788" || c.Bind != "127.0.0.1" {
 		t.Fatalf("默认值不对: %+v", c)
 	}
-	if c.Dict != filepath.Join("/models", "stt-dict.json") {
+	if c.Dict != filepath.Join("/data/dict", "stt-dict.json") {
 		t.Fatalf("Dict = %q", c.Dict)
 	}
-	if c.DictDir != "/dict" || c.DictCache != 64 {
+	if c.DictDir != "/data/dict" || c.DictCache != 64 {
 		t.Fatalf("词典配置不对: dir=%q cache=%d", c.DictDir, c.DictCache)
 	}
 	if c.LockPath != "/tmp/stt-gpu-server.lock" {

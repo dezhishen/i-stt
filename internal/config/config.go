@@ -58,20 +58,20 @@ type Config struct {
 // Load 从环境变量构建配置，不校验文件系统。
 func Load() (*Config, error) {
 	c := &Config{
-		ModelsDir:   env("STT_MODELS_DIR", "/models"),
+		ModelsDir:   env("STT_MODELS_DIR", "/data/models"),
 		Model:       env("STT_MODEL", "ggml-small.bin"),
 		ModelDir:    env("STT_MODEL_DIR", ""),
 		Device:      strings.ToUpper(env("STT_DEVICE", "GPU")),
 		Bind:        env("STT_BIND", "127.0.0.1"),
 		Port:        env("STT_PORT", "8788"),
-		DictDir:     env("STT_DICT_DIR", "/dict"),
+		DictDir:     env("STT_DICT_DIR", "/data/dict"),
 		Prompt:      env("STT_PROMPT", defaultPrompt),
 		LockPath:    env("STT_LOCK", "/tmp/stt-gpu-server.lock"),
 		FFmpeg:      env("STT_FFMPEG", "ffmpeg"),
 		SilkDecoder: env("STT_SILK_DECODER", "silk_v3_decoder"),
 		LogLevel:    strings.ToLower(env("STT_LOG", "info")),
 	}
-	c.Dict = env("STT_DICT", filepath.Join(c.ModelsDir, "stt-dict.json"))
+	c.Dict = env("STT_DICT", filepath.Join(c.DictDir, "stt-dict.json"))
 	c.DefaultGroups = splitList(os.Getenv("STT_DEFAULT_GROUPS"))
 
 	var err error
