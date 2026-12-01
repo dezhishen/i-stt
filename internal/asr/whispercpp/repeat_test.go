@@ -1,0 +1,42 @@
+package whispercpp
+
+import "testing"
+
+func TestLooksLooped(t *testing.T) {
+	loop := ""
+	for i := 0; i < 20; i++ {
+		loop += "关闭主握的空谷"
+	}
+	cases := []struct {
+		name string
+		text string
+		dur  float64
+		want bool
+	}{
+		{"正常短句", "关闭主卧的空调", 1.7, false},
+		{"正常长句", "帮我查一下明天上午十点的会议室预订情况", 4.0, false},
+		{"空", "", 1.7, false},
+		{"铺满20次", loop, 1.7, true},
+		{"语速异常", "这是一段非常长的文本用来触发语速上限判定", 1.0, true},
+		{"真实重复两遍", "好的好的", 2.0, false}, // 只重复 2 次不算循环
+		{"重复三遍", "测试测试测试", 3.0, true},
+		{"块不平铺", "关闭主卧的空调然后打开窗户", 3.0, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := LooksLooped(c.text, c.dur); got != c.want {
+				t.Fatalf("LooksLooped(%q, %.1f) = %v, want %v", c.text, c.dur, got, c.want)
+			}
+		})
+	}
+}
+
+func TestLooksLoopedUnknownDuration(t *testing.T) {
+	// 时长未知时只看平铺特征，不能因为除零/未知而误判
+	if LooksLooped("关闭主卧的空调", 0) {
+		t.Fatal("时长未知时正常文本不应被判为循环")
+	}
+	if !LooksLooped("测试测试测试", 0) {
+		t.Fatal("平铺特征与时长无关")
+	}
+}

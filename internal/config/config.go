@@ -48,6 +48,9 @@ type Config struct {
 	TemperatureInc float64
 	// BestOf 是 t>0 时的采样候选数（STT_BEST_OF），默认 1。
 	BestOf int
+	// RetryTemperature 是重复循环时的重解温度（STT_RETRY_TEMPERATURE），
+	// 默认 0.3；<=0 关闭重解。
+	RetryTemperature float64
 
 	// HTTP
 	Bind string // STT_BIND
@@ -154,6 +157,12 @@ func Load() (*Config, error) {
 	}
 	if c.BestOf <= 0 {
 		return nil, fmt.Errorf("config: STT_BEST_OF 必须为正: %d", c.BestOf)
+	}
+	if c.RetryTemperature, err = envFloat("STT_RETRY_TEMPERATURE", 0.3); err != nil {
+		return nil, err
+	}
+	if c.RetryTemperature < 0 {
+		return nil, fmt.Errorf("config: STT_RETRY_TEMPERATURE 不能为负: %v", c.RetryTemperature)
 	}
 	if c.SilkRate, err = envInt("STT_SILK_RATE", 24000); err != nil {
 		return nil, err

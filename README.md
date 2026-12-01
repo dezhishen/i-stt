@@ -208,6 +208,7 @@ git tag v1.0.0 && git push origin v1.0.0   # 触发 Release 工作流
 | `STT_AUDIO_CTX` | `0`（自适应） | encoder 上下文帧数；0 = 按音频长度收窄，`1500` = 总按 30s 窗口 |
 | `STT_TEMPERATURE_INC` | `0` | 温度回退步长；`0` = 不重试（延迟可预测），`0.2` = whisper 默认 |
 | `STT_BEST_OF` | `1` | 温度 > 0 时的采样候选数（whisper 默认 5） |
+| `STT_RETRY_TEMPERATURE` | `0.3` | 重复循环时的重解温度；`0` = 不重解 |
 | `STT_PORT` | `8788` | 监听端口 |
 | `STT_BIND` | `127.0.0.1` | 监听地址（容器内 `0.0.0.0`） |
 | `STT_DICT_CACHE` | `64` | 按需加载的 LRU 容量（分组数） |

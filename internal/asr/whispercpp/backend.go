@@ -12,12 +12,14 @@ package whispercpp
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"runtime"
 	"strings"
 	"sync"
 	"unsafe"
 
 	"github.com/dezhishen/i-stt/internal/asr"
+	"github.com/dezhishen/i-stt/internal/audio"
 )
 
 /*
@@ -121,6 +123,9 @@ type Backend struct {
 	// temperatureInc / bestOf 控制 whisper 的温度回退重试。
 	temperatureInc float64
 	bestOf         int
+	// retryTemp 是检测到重复循环时的重解温度（<=0 关闭）。
+	retryTemp float64
+	log       *slog.Logger
 
 	mu     sync.Mutex
 	closed bool
@@ -184,8 +189,8 @@ func newBackendImpl(cfg Config) (asr.Backend, error) {
 		modelAudioCtx:  int(C.whisper_model_n_audio_ctx(ctx)),
 		debug:          cfg.Debug,
 		temperatureInc: cfg.TemperatureInc,
-		bestOf:         cfg.BestOf,
-		info: asr.Info{
+		bestOf:         cfg.BestOf, retryTemp: cfg.RetryTemperature,
+		log: cfg.Log, info: asr.Info{
 			Device:  cfg.DeviceLabel,
 			Model:   cfg.ModelPath,
 			Backend: backendName,
@@ -220,6 +225,35 @@ func (b *Backend) Transcribe(ctx context.Context, samples []float32, opts asr.Op
 		return "", fmt.Errorf("%w: 后端已关闭", asr.ErrUnavailable)
 	}
 
+	text, err := b.runFull(samples, opts, 0.0)
+	if err != nil {
+		return "", err
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+
+	// 重复循环：用一次更高的 temperature 重解，跳出循环。
+	// whisper 自带的温度回退也能做到，但它的代价不受控（5 候选 × 多次重试），
+	// 这里只在"确实循环了"的时候付一次钱。
+	dur := float64(len(samples)) / float64(audio.TargetRate)
+	if b.retryTemp > 0 && LooksLooped(text, dur) {
+		if b.debug {
+			b.logDebug("检测到重复循环，升温重解", "temp", b.retryTemp, "chars", len([]rune(text)))
+		}
+		if retry, rerr := b.runFull(samples, opts, b.retryTemp); rerr == nil {
+			// 只在重解确实更干净时采纳
+			if !LooksLooped(retry, dur) && len([]rune(retry)) < len([]rune(text)) {
+				text = retry
+			}
+		}
+	}
+	return text, nil
+}
+
+// runFull 跑一次 whisper_full，返回拼接后的文本。
+// 调用方必须已持有 b.mu。
+func (b *Backend) runFull(samples []float32, opts asr.Options, temperature float64) (string, error) {
 	params := C.whisper_full_default_params(C.WHISPER_SAMPLING_GREEDY)
 	params.print_special = false
 	params.print_progress = false
@@ -228,12 +262,13 @@ func (b *Backend) Transcribe(ctx context.Context, samples []float32, opts asr.Op
 	params.translate = false
 	params.suppress_blank = true
 	params.no_context = true
-	params.temperature = 0.0
+	params.temperature = C.float(temperature)
 	params.n_threads = C.int(b.threads)
 
 	// 温度回退：whisper 默认 temperature_inc=0.2 + greedy.best_of=5。
 	// 噪声音频上会反复重试 × 5 个候选，实测 1.7s 语音能拖到 58s
-	// （2248 个 token × 17.8ms）。默认关掉重试，把延迟变成可预测的。
+	// （2248 个 token × 17.8ms）。默认关掉重试，把延迟变成可预测的；
+	// 重复循环由 Transcribe 里的单次重解兜底。
 	params.temperature_inc = C.float(b.temperatureInc)
 	if b.bestOf > 0 {
 		params.greedy.best_of = C.int(b.bestOf)
@@ -275,10 +310,6 @@ func (b *Backend) Transcribe(ctx context.Context, samples []float32, opts asr.Op
 	for i := 0; i < n; i++ {
 		sb.WriteString(C.GoString(C.whisper_full_get_segment_text(b.ctx, C.int(i))))
 	}
-
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
 	return strings.TrimSpace(sb.String()), nil
 }
 
@@ -295,4 +326,11 @@ func (b *Backend) Close() error {
 		b.ctx = nil
 	}
 	return nil
+}
+
+// logDebug 只在有 logger 时打日志，避免 nil 判断散落各处。
+func (b *Backend) logDebug(msg string, args ...any) {
+	if b.log != nil {
+		b.log.Debug(msg, args...)
+	}
 }

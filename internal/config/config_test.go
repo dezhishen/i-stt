@@ -260,8 +260,8 @@ func TestDecodeKnobsDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.TemperatureInc != 0 || c.BestOf != 1 {
-		t.Fatalf("默认值不对: inc=%v best_of=%d", c.TemperatureInc, c.BestOf)
+	if c.TemperatureInc != 0 || c.BestOf != 1 || c.RetryTemperature != 0.3 {
+		t.Fatalf("默认值不对: inc=%v best_of=%d retry=%v", c.TemperatureInc, c.BestOf, c.RetryTemperature)
 	}
 
 	t.Setenv("STT_TEMPERATURE_INC", "0.2")
