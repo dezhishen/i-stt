@@ -108,12 +108,13 @@ func run() error {
 
 	// 6) HTTP
 	handler := api.New(api.Options{
-		Dict:       engine,
-		ASR:        backend,
-		Decoder:    decoder,
-		BasePrompt: cfg.Prompt,
-		Version:    version,
-		Log:        log,
+		Dict:          engine,
+		ASR:           backend,
+		Decoder:       decoder,
+		BasePrompt:    cfg.Prompt,
+		Version:       version,
+		DefaultGroups: cfg.DefaultGroups,
+		Log:           log,
 	}).Handler()
 
 	srv := &http.Server{

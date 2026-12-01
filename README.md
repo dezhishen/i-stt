@@ -29,7 +29,8 @@ scripts/                     whisper.cpp / silk 解码器编译、上游崩溃�
 - **无静默 CPU 回退**：启动时枚举 ggml 设备，`STT_DEVICE=GPU` 但只有 CPU 设备就直接
   失败并列出可用设备，绝不降级（R3）
 - **单一镜像**：GPU/CPU 靠 `STT_DEVICE` 切换，不维护 `:gpu`/`:cpu` 两个 tag（R8）
-- **词典只按请求生效**：`groups` 缺省 = 不启用任何词典；分组名无效会被忽略（R7）
+- **词典分组是“应用/上下文级”**：`groups` 缺省时回退到 `STT_DEFAULT_GROUPS`，都没配才不启用（R7）
+- **两段式替换**：`replace` 不依赖事前信息，`dict apply` 可对已转写文本再套一组规则（不跑模型）
 - **词典热加载**：`mtime+size` 变化即重读；解析失败沿用上一版，服务不会因词典语法错误挂掉
 - **单实例串行推理**：`whisper_context` 非线程安全，进程内串行 + `flock` 防止双实例抢 GPU
 - **上游崩溃已打补丁**：`ggml-vulkan` 在无可用驱动时会 `SIGABRT`，构建期由
@@ -125,6 +126,14 @@ sttctl dict get home
 sttctl dict
 ```
 
+两段式（先转写、再决定场景）—— 替换不重跑模型：
+
+```bash
+sttctl transcribe /data/voice.wav --raw | sttctl dict apply --group home
+# 或者直接给文本：
+sttctl dict apply --text "关闭主握的空调。" --group home   # → 关闭主卧的空调
+```
+
 版本与升级：
 
 ```bash
@@ -158,6 +167,7 @@ git tag v1.0.0 && git push origin v1.0.0   # 触发 Release 工作流
 | `STT_PORT` | `8788` | 监听端口 |
 | `STT_BIND` | `127.0.0.1` | 监听地址（容器内 `0.0.0.0`） |
 | `STT_DICT` | `$STT_MODELS_DIR/stt-dict.json` | 词典文件 |
+| `STT_DEFAULT_GROUPS` | 空 | 请求不带 `groups` 时的默认分组（逗号分隔）；空 = 不启用词典 |
 | `STT_PROMPT` | 内置中文提示词 | 基础领域提示词 |
 | `STT_LOCK` | `/tmp/stt-gpu-server.lock` | 单实例锁 |
 | `STT_FFMPEG` | `ffmpeg` | ffmpeg 可执行文件 |

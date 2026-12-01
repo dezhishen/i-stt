@@ -36,6 +36,9 @@ type Config struct {
 	// 词典
 	DictPath string // STT_DICT
 	Prompt   string // STT_PROMPT
+	// DefaultGroups 是请求既没带 groups 也没带 app 时使用的分组（STT_DEFAULT_GROUPS）。
+	// 留空则保持“不带分组 = 不启用词典”的老语义。
+	DefaultGroups []string
 
 	// 运行时目录
 	LockPath string // STT_LOCK
@@ -66,6 +69,7 @@ func Load() (*Config, error) {
 		LogLevel:    strings.ToLower(env("STT_LOG", "info")),
 	}
 	c.DictPath = env("STT_DICT", filepath.Join(c.ModelsDir, "stt-dict.json"))
+	c.DefaultGroups = splitList(os.Getenv("STT_DEFAULT_GROUPS"))
 
 	var err error
 	if c.Threads, err = envInt("STT_THREADS", 0); err != nil {
@@ -219,4 +223,15 @@ func envInt(key string, def int) (int, error) {
 		return 0, fmt.Errorf("config: %s 必须是整数: %q", key, v)
 	}
 	return n, nil
+}
+
+// splitList 把 "a, b ,, c" 解析成 ["a","b","c"]。
+func splitList(raw string) []string {
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if p := strings.TrimSpace(part); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
 }

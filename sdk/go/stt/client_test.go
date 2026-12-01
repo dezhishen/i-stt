@@ -3,8 +3,10 @@ package stt
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -148,5 +150,37 @@ func TestBaseURLTrailingSlash(t *testing.T) {
 	c := New("http://127.0.0.1:8788/")
 	if c.BaseURL != "http://127.0.0.1:8788" {
 		t.Fatalf("BaseURL = %q", c.BaseURL)
+	}
+}
+
+func TestApplyDict(t *testing.T) {
+	var gotBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/dict/apply" {
+			http.NotFound(w, r)
+			return
+		}
+		b, _ := io.ReadAll(r.Body)
+		gotBody = string(b)
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"text":"关闭主卧的空调","groups":["home"],"matched":[{"from":"主握","to":"主卧"}]}`))
+	}))
+	defer srv.Close()
+
+	res, err := New(srv.URL).ApplyDict(context.Background(), ApplyRequest{
+		Text:   "关闭主握的空调。",
+		Groups: []string{"home"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Text != "关闭主卧的空调" {
+		t.Fatalf("text = %q", res.Text)
+	}
+	if len(res.Matched) != 1 || res.Matched[0].To != "主卧" {
+		t.Fatalf("matched = %+v", res.Matched)
+	}
+	if !strings.Contains(gotBody, `"text":"关闭主握的空调。"`) || !strings.Contains(gotBody, `"groups":["home"]`) {
+		t.Fatalf("请求体不对: %s", gotBody)
 	}
 }

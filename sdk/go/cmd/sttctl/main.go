@@ -16,6 +16,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"sort"
 	"strings"
@@ -82,6 +83,9 @@ func usage(w *os.File) {
         --replace 主握=主卧        确定性替换（可重复）
         --file group.json        直接给整个分组 JSON
   dict del <group>             删除分组（幂等）
+  dict apply --text "..."      只对已有文本套用 replace + 去尾部标点，不跑模型
+        --group home             启用的分组（缺省用服务端默认分组）
+        （--text 缺省时从 stdin 读）
   version                      打印 CLI 版本 + 服务端版本
         --offline                只打印 CLI 版本，不连服务
         --check                  同时检查 GitHub 上是否有新版本
@@ -231,8 +235,10 @@ func cmdDict(args []string) (int, error) {
 			return dictPut(args[1:])
 		case "del", "delete", "rm":
 			return dictDel(args[1:])
+		case "apply":
+			return dictApply(args[1:])
 		case "help", "-h", "--help":
-			fmt.Println("用法: sttctl dict [get <groups> | put <group> | del <group>]")
+			fmt.Println("用法: sttctl dict [get <groups> | put <group> | del <group> | apply --text ...]")
 			return 0, nil
 		}
 	}
@@ -375,6 +381,46 @@ func dictDel(args []string) (int, error) {
 		return 0, printJSON(map[string]any{"ok": true, "group": positional[0]})
 	}
 	fmt.Printf("已删除 group=%s\n", positional[0])
+	return 0, nil
+}
+
+// dictApply 对已有文本只做替换，不跑模型。
+// 典型用法：先 transcribe 拿 raw，再由调用方判断场景，然后 apply 对应的分组。
+func dictApply(args []string) (int, error) {
+	fs := flag.NewFlagSet("dict apply", flag.ContinueOnError)
+	var c commonFlags
+	c.register(fs)
+	var groups stringList
+	var text string
+	fs.Var(&groups, "group", "词典分组（逗号分隔，可重复）")
+	fs.StringVar(&text, "text", "", "要处理的文本；缺省从 stdin 读取")
+
+	positional, err := parseArgs(fs, args)
+	if err != nil {
+		return 2, err
+	}
+	if text == "" && len(positional) > 0 {
+		text = strings.Join(positional, " ")
+	}
+	if text == "" {
+		data, err := io.ReadAll(io.LimitReader(os.Stdin, 1<<20))
+		if err != nil {
+			return 1, err
+		}
+		text = strings.TrimSpace(string(data))
+	}
+	if strings.TrimSpace(text) == "" {
+		return 2, errors.New("用法: sttctl dict apply --text '...' [--group home]，或通过 stdin 传入文本")
+	}
+
+	res, err := c.newClient().ApplyDict(context.Background(), stt.ApplyRequest{Text: text, Groups: groups})
+	if err != nil {
+		return 1, err
+	}
+	if c.jsonOut {
+		return 0, printJSON(res)
+	}
+	fmt.Println(res.Text)
 	return 0, nil
 }
 

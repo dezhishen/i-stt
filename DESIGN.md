@@ -116,7 +116,7 @@ Vulkan 不需要 kernel 编译缓存，因此不设 `/cache` 卷。
 |---|---|---|---|
 | `path` | string | 是 | **容器内可见的绝对路径**。相对路径必须被拒绝（400） |
 | `language` | string | 否 | ISO-639-1，默认 `zh`；`auto` 或空交给模型检测 |
-| `groups` | string[] | 否 | 启用的词典分组；**空/缺省 = 不启用任何词典** |
+| `groups` | string[] | 否 | 启用的词典分组；**空/缺省 = 用 `STT_DEFAULT_GROUPS`**，它也为空则不启用任何词典 |
 
 响应：
 
@@ -197,6 +197,43 @@ Vulkan 不需要 kernel 编译缓存，因此不设 `/cache` 卷。
 
 删除分组，返回剩余分组列表。不存在时也返回 200（幂等）。
 
+### 4.7 `POST /dict/apply`
+
+对**已有文本**只做 `replace` + 去尾部标点，**不跑模型**。
+
+存在意义：调用方往往要**先看到文本**才知道该用哪一组替换规则（Hermes 先转写，再由大模型判断
+这段在聊家里还是工作）。重跑 whisper 代价太大，而替换本身是纯字符串操作。
+
+请求：
+
+```json
+{"text": "关闭主握的空调。", "groups": ["home"]}
+```
+
+| 字段 | 类型 | 必需 | 说明 |
+|---|---|---|---|
+| `text` | string | 是 | 要处理的文本（通常是 `/transcribe` 返回的 `raw`） |
+| `groups` | string[] | 否 | 空/缺省 → 用 `STT_DEFAULT_GROUPS` |
+
+响应：
+
+```json
+{
+  "text": "关闭主卧的空调",
+  "groups": ["home"],
+  "matched": [{"from": "主握", "to": "主卧"}]
+}
+```
+
+`matched` 是**实际命中**的规则（按应用顺序），便于排查“为什么这词没换掉”。
+空文本返回 400。
+
+典型编排（两段式）：
+
+1. `POST /transcribe`（不带 `groups`）→ 拿 `raw`
+2. 调用方基于 `raw` + 会话上下文决定场景
+3. `POST /dict/apply`（带该场景的 `groups`）→ 得到最终 `text`
+
 ---
 
 ## 5. 词典系统
@@ -227,9 +264,22 @@ Vulkan 不需要 kernel 编译缓存，因此不设 `/cache` 卷。
 
 ### 5.2 分组语义（关键）
 
-**分组只在请求显式指定时生效。** 请求不带 `groups` → 不启用任何词典，输出纯模型结果。
+分组是**应用 / 上下文级**的，不是“语义场景级”的。区别在于“什么信息在转写前是已知的”：
 
-这样调用方可以按场景切换（家里 vs 工作），避免词表互相污染。
+| 信息 | 转写前可知？ | 归属 |
+|---|---|---|
+| 哪个应用 / bot / 用户 / 会话（`hermes-home`、`hermes-work`） | ✅ | 分组名，决定 `vocab` |
+| 前几轮在聊什么（会话历史） | ✅ | 同上 |
+| 这句话本身的语义场景 | ❌ | 只能用 `/dict/apply` 事后处理 |
+
+规则：
+
+- 请求带 `groups` → 用它；不带 → 用 `STT_DEFAULT_GROUPS`；都没有 → **不启用任何词典**
+- `vocab` 必须事前给（否则 `initial_prompt` 不生效），所以只能依赖上面这类事前上下文
+- `replace` 不依赖事前信息：已经转写过的文本可以用 `POST /dict/apply` 重新套另一组规则，
+  不需要重跑模型
+
+这样既能避免词表互相污染（家里 vs 工作），又不会逼着调用方在拿到文本前猜场景。
 
 ### 5.3 热加载
 
@@ -274,6 +324,7 @@ Vulkan 不需要 kernel 编译缓存，因此不设 `/cache` 卷。
 | `STT_PORT` | `8788` | 监听端口 |
 | `STT_BIND` | `127.0.0.1` | 监听地址（容器内用 `0.0.0.0`） |
 | `STT_DICT` | `$STT_MODELS_DIR/stt-dict.json` | 词典文件路径 |
+| `STT_DEFAULT_GROUPS` | 空 | 请求既不带 `groups` 也不带分组时的默认分组（逗号分隔）；留空 = 不启用词典 |
 | `STT_PROMPT` | 内置中文提示词 | 基础领域提示词 |
 | `STT_LOCK` | `/tmp/stt-gpu-server.lock` | 单实例文件锁 |
 | `STT_FFMPEG` | `ffmpeg` | ffmpeg 可执行文件 |
@@ -419,6 +470,7 @@ type Health struct {
 func (c *Client) Transcribe(ctx context.Context, req TranscribeRequest) (*TranscribeResponse, error)
 func (c *Client) Health(ctx context.Context) (*Health, error)
 func (c *Client) GetDict(ctx context.Context, groups []string) (*DictView, error)
+func (c *Client) ApplyDict(ctx context.Context, req ApplyRequest) (*ApplyResponse, error) // 两段式：只做替换
 func (c *Client) PutDictGroup(ctx context.Context, name string, body DictGroup) error
 func (c *Client) DeleteDictGroup(ctx context.Context, name string) error
 ```
@@ -438,6 +490,7 @@ CLI 从 SDK 构建（`sdk/go/cmd/sttctl`），不引入第二套协议；skill �
 | `sttctl health` | 打印 `ok/device/version/model` |
 | `sttctl transcribe <path> [--group a,b] [--lang zh] [--raw]` | 转写；默认只输出文本 |
 | `sttctl dict` / `dict get <g>` / `dict put <g> --vocab … --replace from=to` / `dict del <g>` | 词典维护 |
+| `sttctl dict apply --text "…" [--group g]` | 只对已有文本套替换（两段式，不跑模型） |
 | `sttctl version [--offline] [--check]` | CLI 版本 + **服务端版本** |
 | `sttctl upgrade [--check] [--to vX.Y.Z] [--force]` | CLI 自升级 |
 
@@ -543,7 +596,7 @@ Skill 名称：`local-voice-transcription`
 | A1 | 1.7s 中文语音端到端 ≤ 3s | `sttctl transcribe` 后看服务日志 `took=` |
 | A2 | `GET /health` 返回 `device: GPU` | `sttctl health` |
 | A3 | silk 文件可直接提交 | `sttctl transcribe x.silk` |
-| A4 | 不带 `groups` 时词典不生效 | 同一音频带/不带 `--group`，比较 `--json` 的 `raw`/`text` |
+| A4 | 不带 `groups` 且未配 `STT_DEFAULT_GROUPS` 时词典不生效 | 同一音频带/不带 `--group`，比较 `--json` 的 `raw`/`text` |
 | A5 | `PUT /dict/{g}` 后无需重启即生效 | `sttctl dict put` → 立即转写 |
 | A6 | 词典文件损坏不影响服务 | 写坏 JSON → 仍用旧版；单测 `TestCorruptFileKeepsPreviousVersion` |
 | A7 | 服务不可用时客户端**显式失败** | 停容器 → `sttctl health` 退出码非 0 |
@@ -552,6 +605,8 @@ Skill 名称：`local-voice-transcription`
 | A10 | CLI 能查/升级版本，含服务端版本 | `sttctl version` 输出两行版本；`upgrade --check` 退出码 0/10 |
 | A11 | 无 Vulkan 驱动时不崩溃 | CI 冒烟 job：GPU/CPU 两种启动均干净退出且退出码 < 128 |
 | A12 | 同一镜像靠 `STT_DEVICE` 切换 GPU/CPU | 只需一份 image，无 `:gpu`/`:cpu` tag |
+| A13 | 两段式：先转写再决定场景 | `transcribe --raw` 得 raw → `dict apply --group <场景>` 不改动模型 |
+| A14 | 服务端默认分组可用 | 配 `STT_DEFAULT_GROUPS=home` 后，`transcribe` 不带 `--group` 也能命中热词 |
 
 ---
 

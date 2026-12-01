@@ -137,12 +137,26 @@ func (e *Engine) Vocab(groups []string) []string {
 
 // Apply 对转写结果应用 replace 规则，并去掉尾部标点（DESIGN.md §5.4）。
 func (e *Engine) Apply(groups []string, text string) string {
+	out, _ := e.ApplyDetailed(groups, text)
+	return out
+}
+
+// ApplyDetailed 同 Apply，并额外返回“实际命中”的替换规则（按应用顺序）。
+//
+// 用于 POST /dict/apply：调用方拿到模型原始输出后，可以再按当时才知道的场景
+// 套一次替换，而不必重新跑模型。
+func (e *Engine) ApplyDetailed(groups []string, text string) (string, []Pair) {
 	v := e.View(groups)
 	out := text
+	var matched []Pair
 	for _, p := range v.Replace {
+		if !strings.Contains(out, p.From) {
+			continue
+		}
+		matched = append(matched, p)
 		out = strings.ReplaceAll(out, p.From, p.To)
 	}
-	return TrimTrailingPunct(out)
+	return TrimTrailingPunct(out), matched
 }
 
 // Get 返回单个分组的副本。

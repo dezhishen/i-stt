@@ -116,3 +116,23 @@ func TestLoadRejectsBadPort(t *testing.T) {
 		t.Fatal("非法端口应报错")
 	}
 }
+
+func TestDefaultGroupsFromEnv(t *testing.T) {
+	t.Setenv("STT_DEFAULT_GROUPS", " home , work ,, ")
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.DefaultGroups) != 2 || c.DefaultGroups[0] != "home" || c.DefaultGroups[1] != "work" {
+		t.Fatalf("DefaultGroups = %v", c.DefaultGroups)
+	}
+
+	t.Setenv("STT_DEFAULT_GROUPS", "")
+	c, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.DefaultGroups) != 0 {
+		t.Fatalf("未配置时 DefaultGroups 应为空，得到 %v", c.DefaultGroups)
+	}
+}

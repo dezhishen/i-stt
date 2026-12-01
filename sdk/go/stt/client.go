@@ -184,6 +184,39 @@ func (c *Client) GetDict(ctx context.Context, groups []string) (*DictView, error
 	return &out, nil
 }
 
+// ApplyRequest 是 POST /dict/apply 的请求体。
+type ApplyRequest struct {
+	// Text 是要处理的文本（通常是 transcribe 返回的 raw）。
+	Text string `json:"text"`
+	// Groups 是启用的词典分组；空表示由服务端默认分组决定。
+	Groups []string `json:"groups,omitempty"`
+}
+
+// ApplyResponse 是 POST /dict/apply 的响应。
+type ApplyResponse struct {
+	// Text 是应用替换并去掉尾部标点后的结果。
+	Text string `json:"text"`
+	// Groups 是实际生效的分组。
+	Groups []string `json:"groups"`
+	// Matched 是实际命中的替换规则，便于排查。
+	Matched []DictPair `json:"matched"`
+}
+
+// ApplyDict 对已有文本套用词典替换，不重新跑模型。
+//
+// 典型用法（先转写、后决定场景）：
+//
+//	tr, _ := c.Transcribe(ctx, stt.TranscribeRequest{Path: p})   // 不带 groups，拿 raw
+//	// ……大模型判断这段是"家里"还是"工作"……
+//	out, _ := c.ApplyDict(ctx, stt.ApplyRequest{Text: tr.Raw, Groups: []string{"home"}})
+func (c *Client) ApplyDict(ctx context.Context, req ApplyRequest) (*ApplyResponse, error) {
+	var out ApplyResponse
+	if err := c.do(ctx, http.MethodPost, "/dict/apply", req, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 // PutDictGroup 整体替换一个分组（幂等），写入后立即生效。
 func (c *Client) PutDictGroup(ctx context.Context, name string, body DictGroup) error {
 	if body.Vocab == nil {

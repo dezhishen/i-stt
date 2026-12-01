@@ -35,7 +35,9 @@ type Options struct {
 	Decoder    Decoder
 	BasePrompt string
 	Version    string
-	Log        *slog.Logger
+	// DefaultGroups 是请求没带 groups 时使用的分组（STT_DEFAULT_GROUPS）。
+	DefaultGroups []string
+	Log           *slog.Logger
 }
 
 // Server 是 HTTP 服务。
@@ -45,6 +47,7 @@ type Server struct {
 	decoder    Decoder
 	basePrompt string
 	version    string
+	defaults   []string
 	log        *slog.Logger
 	mux        *http.ServeMux
 }
@@ -61,12 +64,14 @@ func New(opts Options) *Server {
 		decoder:    opts.Decoder,
 		basePrompt: opts.BasePrompt,
 		version:    opts.Version,
+		defaults:   opts.DefaultGroups,
 		log:        log.With("component", "http"),
 		mux:        http.NewServeMux(),
 	}
 	s.mux.HandleFunc("GET /health", s.handleHealth)
 	s.mux.HandleFunc("POST /transcribe", s.handleTranscribe)
 	s.mux.HandleFunc("GET /dict", s.handleGetDict)
+	s.mux.HandleFunc("POST /dict/apply", s.handleApplyDict)
 	s.mux.HandleFunc("PUT /dict/{group}", s.handlePutDict)
 	s.mux.HandleFunc("DELETE /dict/{group}", s.handleDeleteDict)
 	return s
@@ -130,8 +135,12 @@ func (s *Server) handleTranscribe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 2) 词典：只有显式指定的分组才生效
-	view := s.dict.View(req.Groups)
+	// 2) 词典：显式指定的分组优先；没指定则回退到服务端默认分组（STT_DEFAULT_GROUPS）
+	groups := req.Groups
+	if len(groups) == 0 {
+		groups = s.defaults
+	}
+	view := s.dict.View(groups)
 	prompt, dropped := asr.BuildPrompt(s.basePrompt, view.Vocab)
 	if dropped > 0 {
 		s.log.Warn("词表超出提示词预算，已截断", "dropped", dropped, "groups", view.Groups)
@@ -208,6 +217,45 @@ func (s *Server) handleGetDict(w http.ResponseWriter, r *http.Request) {
 		"vocab":        view.Vocab,
 		"prompt_chars": asr.PromptRunes(prompt),
 	})
+}
+
+// POST /dict/apply：对已有文本只做 replace + 去尾部标点，不跑模型。
+//
+// 用途：调用方往往要**先**看到文本，才知道该用哪一组替换规则（例如 Hermes 先转写，
+// 再由大模型判断这段是在聊家里还是工作）。重跑 whisper 代价太大，这里只做字符串处理。
+type applyRequest struct {
+	Text   string   `json:"text"`
+	Groups []string `json:"groups"`
+}
+
+type applyResponse struct {
+	Text    string      `json:"text"`
+	Groups  []string    `json:"groups"`
+	Matched []dict.Pair `json:"matched"`
+}
+
+func (s *Server) handleApplyDict(w http.ResponseWriter, r *http.Request) {
+	var req applyRequest
+	if err := decodeJSON(w, r, &req, false); err != nil {
+		writeError(w, http.StatusBadRequest, "BadRequest: "+err.Error())
+		return
+	}
+	if strings.TrimSpace(req.Text) == "" {
+		writeError(w, http.StatusBadRequest, "BadRequest: text 不能为空")
+		return
+	}
+
+	groups := req.Groups
+	if len(groups) == 0 {
+		groups = s.defaults
+	}
+	view := s.dict.View(groups)
+	text, matched := s.dict.ApplyDetailed(view.Groups, req.Text)
+
+	if matched == nil {
+		matched = []dict.Pair{}
+	}
+	writeJSON(w, http.StatusOK, applyResponse{Text: text, Groups: view.Groups, Matched: matched})
 }
 
 func (s *Server) handlePutDict(w http.ResponseWriter, r *http.Request) {

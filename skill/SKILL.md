@@ -48,6 +48,30 @@ sttctl transcribe /data/voice.wav --json         # 完整字段（device/dur/raw
 - `--group` 为空 = 不启用任何词典；可写 `--group home,work` 或重复传
 - 没有鉴权，只在内网/单用户场景使用
 
+## 先转写，再决定场景（两段式）
+
+调用时你**通常还不知道**这段话属于什么领域 —— 要看到文本才知道。所以别在转写前"猜场景"。
+
+```bash
+# 1) 先不带分组转写，拿模型原始输出
+sttctl transcribe /data/voice.silk --raw
+
+# 2) 结合文本 + 会话上下文判断（家里？工作？）
+
+# 3) 只对文本套用该场景的替换规则：不重跑模型，毫秒级
+sttctl dict apply --group home --text "关闭主握的空调。"
+# → 关闭主卧的空调
+```
+
+为什么这么设计：
+
+- `vocab`（热词）必须**事前**给，否则 `initial_prompt` 不生效 —— 它只能依赖你转写前就知道的
+  信息（哪个应用 / 哪个会话 / 哪个用户），比如 `--group hermes-home`
+- `replace`（改错字）是纯字符串替换，**事后**做完全等价，而且可以换组重做
+- 服务端可以配 `STT_DEFAULT_GROUPS`，让零参数调用也自带热词
+
+**不要**为了选对热词而提前猜语义场景：猜错会把无关词表塞进 `initial_prompt`，反而降低准确率。
+
 ## 词典维护
 
 ```bash
