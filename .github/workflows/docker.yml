@@ -67,3 +67,25 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      # 正式版上线后，同版本的预发布镜像 tag（如 0.0.1-rc1）就该消失了：
+      # 一个产物只留一个名字。best-effort，权限不够也不拖红构建。
+      - name: 清理同版本预发布镜像
+        if: startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-')
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VER: ${{ github.ref_name }}
+        run: |
+          set -u
+          ver="${VER#v}"
+          ids="$(gh api --paginate "/user/packages/container/i-stt/versions" \
+            --jq ".[] | select(.metadata.container.tags[]? | startswith(\"${ver}-\")) | .id" || true)"
+          if [ -z "${ids}" ]; then
+            echo "没有需要清理的预发布镜像"
+            exit 0
+          fi
+          for id in ${ids}; do
+            echo "==> 删除镜像版本 ${id}"
+            gh api -X DELETE "/user/packages/container/i-stt/versions/${id}" || true
+          done
