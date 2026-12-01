@@ -58,15 +58,17 @@ scripts/                     whisper.cpp / silk 解码器编译、上游崩溃�
 
 ```bash
 make whisper     # 编译 whisper.cpp 静态库到 third_party/whisper.cpp/lib
-make build       # go build -tags whispercpp → bin/stt
+make build       # CGO + -tags whispercpp → bin/stt
 ```
 
-没有 Vulkan 工具链时可以用纯 CPU 构建（**仅限开发调试，违反 R2**）：
+想在 CPU 上跑**不用另编一个二进制**：同一个产物用 `STT_DEVICE=CPU` 启动即可
+（ggml 的 CPU 后端一直链在里面）。不带 `-tags whispercpp` 构建出来的是桩，
+启动时会显式失败，不会假装能推理（R3）。
 
-```bash
-GGML_VULKAN=OFF make whisper
-make build TAGS=whispercpp\ whispercpu
-```
+> 编辑器提示：`internal/asr/whispercpp/backend.go` 带 `//go:build whispercpp`，
+> gopls 默认会提示 "excluded due to build tags"。需要编辑器里也走真实实现时，
+> 在 `.vscode/settings.json` 里加 `"gopls": {"buildFlags": ["-tags=whispercpp"]}`
+> （前提是已执行过 `make whisper`）。
 
 只跑 HTTP/词典单测（不需要 whisper.cpp）：
 

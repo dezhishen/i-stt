@@ -22,6 +22,7 @@ import (
 
 /*
 #cgo CFLAGS: -I${SRCDIR}/../../../third_party/whisper.cpp/include -I${SRCDIR}/../../../third_party/whisper.cpp/ggml/include
+#cgo LDFLAGS: -L${SRCDIR}/../../../third_party/whisper.cpp/lib -lwhisper -lggml -lggml-vulkan -lggml-cpu -lggml-base -lvulkan -lstdc++ -lm -lpthread
 
 #include <stdlib.h>
 #include <stdbool.h>
@@ -91,6 +92,9 @@ func Devices() []asr.DeviceDesc {
 // SystemInfo 返回 whisper 自己报告的编译/设备信息，用于启动日志留证。
 func SystemInfo() string { return strings.TrimSpace(C.GoString(C.stt_system_info())) }
 
+// backendName 是后端描述，用于 /health 与日志。
+const backendName = "whisper.cpp (Vulkan)"
+
 // Backend 是 whisper.cpp 推理后端。
 type Backend struct {
 	ctx     *C.struct_whisper_context
@@ -151,7 +155,7 @@ func New(cfg Config) (asr.Backend, error) {
 		info: asr.Info{
 			Device:  cfg.DeviceLabel,
 			Model:   cfg.ModelPath,
-			Backend: backendName(),
+			Backend: backendName,
 		},
 	}
 	return b, nil
