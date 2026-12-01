@@ -115,11 +115,17 @@ func isPunctOnly(s string) bool {
 	return true
 }
 
-// maxRepeatCopies 是短音频重复拼接的份数上限：3 份够把 0.4s 拉到 1.2s，
-// 再多只是浪费解码时间。
-const maxRepeatCopies = 3
+// maxRepeatCopies 是短音频重复拼接的份数上限。
+// 优先"重复内容"而不是"补静音"：0.15s 的语音重复 8 份也能拉到 1.2s，
+// 而补静音只会让 no_speech_prob 更高。上限只是防止 50ms 的碎片被放大几十份。
+const maxRepeatCopies = 8
 
-// whisperMinInputSec 是 whisper.cpp 的硬性下限：mel 少于 100 帧（1.0s）时
-// whisper_full 直接 return 0，一个字都不会出（upstream issue #39）。
-// 短于它的输入必须补静音，否则再好的参数也是空结果。
-const whisperMinInputSec = 1.0
+// whisperMinInputSec 是 whisper.cpp 的硬性下限：mel 少于 100 帧时 whisper_full
+// 直接 return 0，一个字都不会出（upstream issue #39）。
+//
+// 注意帧数换算：16000 采样的 1.00s 只有 99 帧（末帧被丢掉），实测日志就是
+// "input is too short - 990 ms"。所以补静音的目标要留 100ms 余量。
+const (
+	whisperMinInputSec = 1.0
+	whisperPadTarget   = 1.1
+)

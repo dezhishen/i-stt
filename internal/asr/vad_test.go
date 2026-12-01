@@ -135,3 +135,16 @@ func TestPadTo(t *testing.T) {
 		t.Fatal("minDur=0 时不该补")
 	}
 }
+
+// 0.3s 的语音重复到 1.2s：这正是日志里 copies=3 只到 0.94s 的场景。
+func TestRepeatToMinCoversOneSecond(t *testing.T) {
+	const sr = 16000
+	short := make([]float32, sr*3/10) // 0.3s
+	got, copies := RepeatToMin(short, 1.2, sr, 8)
+	if copies != 4 {
+		t.Fatalf("copies = %d，期望 4（0.3s×4≥1.2s）", copies)
+	}
+	if d := float64(len(got)) / sr; d < 1.2 {
+		t.Fatalf("拼接后 %.2fs，期望 ≥1.2s（否则 whisper 只看到 99 帧 mel）", d)
+	}
+}

@@ -263,10 +263,11 @@ func (b *Backend) Transcribe(ctx context.Context, samples []float32, opts asr.Op
 	}
 	// whisper 硬性要求 ≥1s（whisper.cpp issue #39：少于 100 帧 mel 直接 return 0，
 	// 一个字都不出）。补静音不会伪造内容，也是上游自己建议的做法。
-	if padded, ok := asr.PadTo(pcm, whisperMinInputSec, audio.TargetRate); ok {
+	// 目标留 100ms 余量：1.00s 的样本只有 99 帧 mel，仍会触发 "input is too short"。
+	if padded, ok := asr.PadTo(pcm, whisperPadTarget, audio.TargetRate); ok {
 		b.logDebug("补静音到 whisper 最小输入时长",
 			"from", fmt.Sprintf("%.2f", float64(len(pcm))/float64(audio.TargetRate)),
-			"to", fmt.Sprintf("%.2f", whisperMinInputSec))
+			"to", fmt.Sprintf("%.2f", whisperPadTarget))
 		pcm = padded
 	}
 	dur := float64(len(pcm)) / float64(audio.TargetRate)
