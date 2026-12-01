@@ -40,3 +40,32 @@ func TestLooksLoopedUnknownDuration(t *testing.T) {
 		t.Fatal("平铺特征与时长无关")
 	}
 }
+
+func TestCollapseRepeats(t *testing.T) {
+	loop := ""
+	for i := 0; i < 20; i++ {
+		loop += "关闭主握的空谷"
+	}
+	cases := []struct {
+		name    string
+		in      string
+		want    string
+		changed bool
+	}{
+		{"铺满20次", loop, "关闭主握的空谷", true},
+		{"带尾部标点", loop + "。", "关闭主握的空谷", true},
+		{"正常文本不动", "关闭主卧的空调", "关闭主卧的空调", false},
+		{"重复两次不动", "好的好的", "好的好的", false},
+		{"短文本不动", "测试测试测试", "测试测试测试", false}, // 9 字以下不折叠
+		{"块不平铺不动", "关闭主卧的空调然后开窗", "关闭主卧的空调然后开窗", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, changed := CollapseRepeats(c.in)
+			if got != c.want || changed != c.changed {
+				t.Fatalf("CollapseRepeats(%q) = (%q, %v)，期望 (%q, %v)",
+					c.in, got, changed, c.want, c.changed)
+			}
+		})
+	}
+}

@@ -241,7 +241,8 @@ git tag v1.0.0 && git push origin v1.0.0   # 触发 Release 工作流
 打不开时不会阻断启动，只是回落成只写 stdout 并警告一句。
 
 排障时开 `-e STT_LOG=debug`：除访问日志外，whisper/ggml 自己的日志也会并进来
-（统一进 slog，包括滚动文件），每次转写还会打印 `t_mel / t_encode / t_decode`。
+（统一进 slog，包括滚动文件），每次转写还会打印 `t_mel / t_encode / t_decode`，
+以及 `音频体检`（时长/峰值/RMS/有声比例）和 `whisper 段落统计`（no_speech 概率）。
 
 模型缺失、设备不匹配、端口占用这类致命错误也会写进日志文件，
 容器退出了照样能查到原因。

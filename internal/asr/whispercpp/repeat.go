@@ -51,3 +51,47 @@ func tiledByRepeat(runes []rune) bool {
 	}
 	return false
 }
+
+// CollapseRepeats 把「A A A …」压成一次 A；没折叠时返回原文本。
+//
+// 这是兜底：重解也跳不出循环时，至少别把 20 遍原样吐给调用方。
+// 只在整段能被一个小块平铺时动手，正常文本（哪怕有"好的好的"）不会被误压。
+func CollapseRepeats(text string) (string, bool) {
+	trimmed := strings.TrimSpace(text)
+	runes := []rune(trimmed)
+	if len(runes) < 9 {
+		return text, false
+	}
+	// 允许尾部有少量标点/空白不参与平铺
+	for blk := 2; blk*3 <= len(runes); blk++ {
+		reps := len(runes) / blk
+		if reps < 3 {
+			break
+		}
+		tiled := true
+		for i := blk; i < reps*blk; i++ {
+			if runes[i] != runes[i%blk] {
+				tiled = false
+				break
+			}
+		}
+		if tiled {
+			// 尾巴（不足一个块的部分）如果是空的或纯标点，一并丢掉
+			if rest := string(runes[reps*blk:]); strings.TrimSpace(rest) != "" &&
+				!isPunctOnly(rest) {
+				continue
+			}
+			return string(runes[:blk]), true
+		}
+	}
+	return text, false
+}
+
+func isPunctOnly(s string) bool {
+	for _, r := range s {
+		if !strings.ContainsRune("。，、！？；：,.!?;:", r) {
+			return false
+		}
+	}
+	return true
+}

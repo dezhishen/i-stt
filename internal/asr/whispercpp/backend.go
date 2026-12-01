@@ -225,7 +225,26 @@ func (b *Backend) Transcribe(ctx context.Context, samples []float32, opts asr.Op
 		return "", fmt.Errorf("%w: 后端已关闭", asr.ErrUnavailable)
 	}
 
-	text, err := b.runFull(samples, opts, 0.0)
+	// 首尾静音是重复循环最常见的诱因（微信语音常带几百毫秒静音），先裁掉。
+	origDur := float64(len(samples)) / float64(audio.TargetRate)
+	trimmed := asr.TrimSilence(samples)
+	stats := asr.Stats(trimmed, audio.TargetRate)
+	if b.debug {
+		b.logDebug("音频体检",
+			"dur", fmt.Sprintf("%.2f", origDur),
+			"after_trim", fmt.Sprintf("%.2f", stats.Duration),
+			"peak", fmt.Sprintf("%.3f", stats.Peak),
+			"rms", fmt.Sprintf("%.3f", stats.RMS),
+			"speech_ratio", fmt.Sprintf("%.2f", stats.Ratio))
+	}
+	if len(trimmed) == 0 {
+		return "", nil
+	}
+	dur := float64(len(trimmed)) / float64(audio.TargetRate)
+	// 每段的 token 上限：正常情况下够用，循环时能把"438 步、1047 字"截住。
+	maxTokens := 32 + int(dur*16)
+
+	text, err := b.runFull(trimmed, opts, 0.0, maxTokens)
 	if err != nil {
 		return "", err
 	}
@@ -236,16 +255,23 @@ func (b *Backend) Transcribe(ctx context.Context, samples []float32, opts asr.Op
 	// 重复循环：用一次更高的 temperature 重解，跳出循环。
 	// whisper 自带的温度回退也能做到，但它的代价不受控（5 候选 × 多次重试），
 	// 这里只在"确实循环了"的时候付一次钱。
-	dur := float64(len(samples)) / float64(audio.TargetRate)
 	if b.retryTemp > 0 && LooksLooped(text, dur) {
-		if b.debug {
-			b.logDebug("检测到重复循环，升温重解", "temp", b.retryTemp, "chars", len([]rune(text)))
-		}
-		if retry, rerr := b.runFull(samples, opts, b.retryTemp); rerr == nil {
+		b.logDebug("检测到重复循环，升温重解",
+			"temp", b.retryTemp, "chars", len([]rune(text)),
+			"speech_ratio", fmt.Sprintf("%.2f", stats.Ratio))
+		if retry, rerr := b.runFull(trimmed, opts, b.retryTemp, maxTokens); rerr == nil {
 			// 只在重解确实更干净时采纳
-			if !LooksLooped(retry, dur) && len([]rune(retry)) < len([]rune(text)) {
+			if len([]rune(retry)) < len([]rune(text)) {
 				text = retry
 			}
+		}
+	}
+
+	// 最后一层保险：还是循环就把它压成一次，别把 20 遍原样吐给调用方。
+	if LooksLooped(text, dur) {
+		if collapsed, changed := CollapseRepeats(text); changed {
+			b.logDebug("输出仍循环，已折叠为单次", "from", len([]rune(text)), "to", len([]rune(collapsed)))
+			text = collapsed
 		}
 	}
 	return text, nil
@@ -253,7 +279,7 @@ func (b *Backend) Transcribe(ctx context.Context, samples []float32, opts asr.Op
 
 // runFull 跑一次 whisper_full，返回拼接后的文本。
 // 调用方必须已持有 b.mu。
-func (b *Backend) runFull(samples []float32, opts asr.Options, temperature float64) (string, error) {
+func (b *Backend) runFull(samples []float32, opts asr.Options, temperature float64, maxTokens int) (string, error) {
 	params := C.whisper_full_default_params(C.WHISPER_SAMPLING_GREEDY)
 	params.print_special = false
 	params.print_progress = false
@@ -270,6 +296,9 @@ func (b *Backend) runFull(samples []float32, opts asr.Options, temperature float
 	// （2248 个 token × 17.8ms）。默认关掉重试，把延迟变成可预测的；
 	// 重复循环由 Transcribe 里的单次重解兜底。
 	params.temperature_inc = C.float(b.temperatureInc)
+	if maxTokens > 0 {
+		params.max_tokens = C.int(maxTokens)
+	}
 	if b.bestOf > 0 {
 		params.greedy.best_of = C.int(b.bestOf)
 	}
@@ -309,6 +338,25 @@ func (b *Backend) runFull(samples []float32, opts asr.Options, temperature float
 	var sb strings.Builder
 	for i := 0; i < n; i++ {
 		sb.WriteString(C.GoString(C.whisper_full_get_segment_text(b.ctx, C.int(i))))
+	}
+	if b.debug {
+		// no_speech 高 = 模型认为这段根本没人说话；这是判"是不是音频被解坏了"的关键指标
+		lo, hi := 1.0, 0.0
+		for i := 0; i < n; i++ {
+			p := float64(C.whisper_full_get_segment_no_speech_prob(b.ctx, C.int(i)))
+			if p < lo {
+				lo = p
+			}
+			if p > hi {
+				hi = p
+			}
+		}
+		b.logDebug("whisper 段落统计",
+			"segments", n,
+			"audio_ctx", int(params.audio_ctx),
+			"max_tokens", maxTokens,
+			"no_speech_min", fmt.Sprintf("%.2f", lo),
+			"no_speech_max", fmt.Sprintf("%.2f", hi))
 	}
 	return strings.TrimSpace(sb.String()), nil
 }
