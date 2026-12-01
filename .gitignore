@@ -9,3 +9,6 @@
 *.pcm
 
 /sdk/go/vendor/
+
+# go build 在包目录里直接产物（容易被 go build ./... 顺手生成）
+/sdk/go/cmd/sttctl/sttctl
