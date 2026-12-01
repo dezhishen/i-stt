@@ -84,7 +84,7 @@ func newHarness(t *testing.T) *harness {
 
 	fk := &fakeASR{out: "关闭主握的空调。"}
 	dec := &fakeDecoder{audio: &audio.Audio{Samples: make([]float32, 27200), SampleRate: audio.TargetRate}}
-	engine := dict.New(path, nil)
+	engine := dict.New(dict.Options{Dir: dir, LegacyPath: path})
 
 	return &harness{
 		srv:   New(Options{Dict: engine, ASR: fk, Decoder: dec, BasePrompt: "基础提示词。", Version: "v9.9.9", Log: nil}),
@@ -223,19 +223,34 @@ func TestTranscribeBackendFailureIs500(t *testing.T) {
 func TestGetDictSummaryAndView(t *testing.T) {
 	h := newHarness(t)
 
+	// 摘要：分组名 + 常用词典规模 + 缓存状态，不逐个加载分组
 	w := h.do(t, http.MethodGet, "/dict", "")
 	if w.Code != http.StatusOK {
 		t.Fatalf("status = %d", w.Code)
 	}
 	sum := decodeBody[struct {
-		Available map[string]dict.GroupStat `json:"available"`
-		Hint      string                    `json:"hint"`
+		Names  []string        `json:"names"`
+		Common dict.GroupStat  `json:"common"`
+		Cache  dict.CacheStats `json:"cache"`
+		Hint   string          `json:"hint"`
 	}](t, w)
-	if sum.Available["home"].Vocab != 3 || sum.Available["home"].Replace != 1 {
-		t.Fatalf("available = %+v", sum.Available)
+	if len(sum.Names) != 2 {
+		t.Fatalf("names = %v", sum.Names)
+	}
+	if sum.Cache.Capacity == 0 {
+		t.Fatalf("cache = %+v", sum.Cache)
 	}
 	if sum.Hint == "" {
 		t.Fatal("hint 不应为空")
+	}
+
+	// ?stats=1 才附带每个分组的规则数
+	w = h.do(t, http.MethodGet, "/dict?stats=1", "")
+	stats := decodeBody[struct {
+		Available map[string]dict.GroupStat `json:"available"`
+	}](t, w)
+	if stats.Available["home"].Vocab != 3 || stats.Available["home"].Replace != 1 {
+		t.Fatalf("available = %+v", stats.Available)
 	}
 
 	w = h.do(t, http.MethodGet, "/dict?groups=home", "")
@@ -253,6 +268,68 @@ func TestGetDictSummaryAndView(t *testing.T) {
 	}
 	if view.PromptChars <= 0 {
 		t.Fatalf("prompt_chars = %d", view.PromptChars)
+	}
+}
+
+// 治理接口：增量改、搜、重建、导出导入。
+func TestDictGovernanceEndpoints(t *testing.T) {
+	h := newHarness(t)
+
+	// PATCH：只加一条规则，其他内容保留
+	w := h.do(t, http.MethodPatch, "/dict/home", `{"add_replace":[{"from":"小男瓜","to":"小南瓜","freq":7}]}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("patch status = %d, body = %s", w.Code, w.Body.String())
+	}
+	patched := decodeBody[struct {
+		Vocab   int `json:"vocab"`
+		Replace int `json:"replace"`
+	}](t, w)
+	if patched.Replace != 2 || patched.Vocab != 3 {
+		t.Fatalf("patch 结果 = %+v", patched)
+	}
+
+	// 搜索
+	w = h.do(t, http.MethodGet, "/dict/search?q=主握", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("search status = %d", w.Code)
+	}
+	found := decodeBody[struct {
+		Hits []dict.SearchHit `json:"hits"`
+	}](t, w)
+	if len(found.Hits) == 0 || found.Hits[0].Group != "home" {
+		t.Fatalf("hits = %+v", found.Hits)
+	}
+
+	// 重建索引
+	w = h.do(t, http.MethodPost, "/dict/rebuild", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("rebuild status = %d", w.Code)
+	}
+	rep := decodeBody[dict.RebuildReport](t, w)
+	if rep.Groups != 2 || len(rep.Invalid) != 0 {
+		t.Fatalf("rebuild = %+v", rep)
+	}
+
+	// 导出后再导入（merge）应保持幂等
+	w = h.do(t, http.MethodGet, "/dict/export", "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("export status = %d", w.Code)
+	}
+	snap := decodeBody[dict.Snapshot](t, w)
+	if len(snap.Groups) != 2 {
+		t.Fatalf("export groups = %v", snap.Groups)
+	}
+	body := `{"mode":"merge","groups":{"car":{"vocab":["天窗"]}}}`
+	if w = h.do(t, http.MethodPost, "/dict/import", body); w.Code != http.StatusOK {
+		t.Fatalf("import status = %d, body = %s", w.Code, w.Body.String())
+	}
+	if names := h.dict.Names(); len(names) != 3 {
+		t.Fatalf("import 后分组 = %v", names)
+	}
+
+	// 统计
+	if w = h.do(t, http.MethodGet, "/dict/stats", ""); w.Code != http.StatusOK {
+		t.Fatalf("stats status = %d", w.Code)
 	}
 }
 

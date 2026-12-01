@@ -1,19 +1,15 @@
 // Package dict 实现词典引擎（DESIGN.md §5）。
 //
-// 关键语义：
-//   - 分组只在请求显式指定时生效，空/缺省 = 不启用任何词典
-//   - vocab 拼进 initial_prompt，replace 对转写结果做确定性字符串替换
-//   - 文件 mtime/size 变化即热加载；解析失败沿用上一版，绝不让服务不可用
-//   - 写入必须原子（临时文件 + rename）
+// 存储：一组成员一个文件（<dir>/groups/<name>.json），常用词单独放 <dir>/common.json。
+// 运行：按需加载 + LRU 淘汰，分组数量增长时内存不会线性膨胀；写入只重写受影响的分组。
 package dict
 
 import (
-	"encoding/json"
+	"bytes"
 	"errors"
 	"fmt"
 	"log/slog"
 	"os"
-	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -23,48 +19,96 @@ import (
 
 const (
 	maxGroupNameLen = 64
-	maxVocabWords   = 200
-	maxReplacePairs = 500
+	maxVocabWords   = 500
+	maxReplacePairs = 2000
 	maxWordRunes    = 64
+	maxFreq         = 1_000_000
+	defaultLimit    = 50
 )
 
-// ErrInvalidGroupName 表示分组名不合法（只允许 [A-Za-z0-9_-]）。
-var ErrInvalidGroupName = errors.New("invalid group name")
-
-// ErrInvalidGroup 表示分组内容不合法。
-var ErrInvalidGroup = errors.New("invalid group body")
+// 对外暴露的错误，供 HTTP 层映射状态码。
+var (
+	ErrInvalidGroupName = errors.New("invalid group name")
+	ErrInvalidGroup     = errors.New("invalid group body")
+	ErrGroupNotFound    = errors.New("group not found")
+)
 
 var groupNameRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
-// Pair 是一条确定性替换规则。
+// Pair 是一条确定性替换规则。Freq 是词频先验，越大越先被采用。
 type Pair struct {
 	From string `json:"from"`
 	To   string `json:"to"`
+	Freq int    `json:"freq,omitempty"`
 }
 
-// Group 是一个词典分组。
+// Group 是一个词典分组（一个应用 / 一个使用者的词表）。
 type Group struct {
 	Vocab   []string `json:"vocab"`
 	Replace []Pair   `json:"replace"`
 }
 
-// fileDoc 是词典文件的磁盘结构（DESIGN.md §5.1）。
-type fileDoc struct {
-	Groups        map[string]Group `json:"groups"`
-	DefaultGroups []string         `json:"default_groups"`
-}
-
-// GroupStat 是 GET /dict 的分组摘要。
+// GroupStat 是单个分组的规模摘要。
 type GroupStat struct {
 	Replace int `json:"replace"`
 	Vocab   int `json:"vocab"`
 }
 
-// View 是一组生效词典的合并视图。
+// View 是"常用词典 + 请求分组"合并后的生效视图。
 type View struct {
 	Groups  []string
 	Replace []Pair
 	Vocab   []string
+}
+
+// CacheStats 是内存占用与命中情况，用于治理观测。
+type CacheStats struct {
+	Capacity  int   `json:"capacity"`
+	Loaded    int   `json:"loaded"`
+	Total     int   `json:"total"`
+	Hits      int64 `json:"hits"`
+	Misses    int64 `json:"misses"`
+	Evictions int64 `json:"evictions"`
+}
+
+// RebuildReport 是索引重建的结果。
+type RebuildReport struct {
+	Groups  int      `json:"groups"`
+	Invalid []string `json:"invalid"`
+	Pruned  []string `json:"pruned"`
+	TookMS  int64    `json:"took_ms"`
+}
+
+// Patch 是对单个分组的增量修改（大模型友好：不必先读全量再整组覆盖）。
+type Patch struct {
+	AddVocab      []string `json:"add_vocab"`
+	RemoveVocab   []string `json:"remove_vocab"`
+	AddReplace    []Pair   `json:"add_replace"`
+	RemoveReplace []Pair   `json:"remove_replace"`
+}
+
+// SearchHit 是一条搜索命中。
+type SearchHit struct {
+	Group string `json:"group"`
+	Type  string `json:"type"` // vocab | replace
+	Word  string `json:"word,omitempty"`
+	From  string `json:"from,omitempty"`
+	To    string `json:"to,omitempty"`
+	Freq  int    `json:"freq,omitempty"`
+}
+
+// Snapshot 是整份词典（导出 / 导入用）。
+type Snapshot struct {
+	Common *Group           `json:"common,omitempty"`
+	Groups map[string]Group `json:"groups"`
+}
+
+// Options 是引擎的构造参数。
+type Options struct {
+	Dir        string // 词典根目录（默认 /dict）
+	LegacyPath string // v1 单文件词典，存在则一次性迁移
+	Capacity   int    // LRU 容量（分组数），<=0 时取默认
+	Log        *slog.Logger
 }
 
 type stamp struct {
@@ -75,76 +119,179 @@ type stamp struct {
 
 // Engine 是并发安全的词典引擎。
 type Engine struct {
-	path string
-	log  *slog.Logger
+	dir    string
+	legacy string
+	log    *slog.Logger
 
-	mu       sync.RWMutex
-	groups   map[string]Group
-	defaults []string
-	stamp    stamp
+	mu          sync.RWMutex
+	idx         map[string]string // name -> file path
+	idxStamp    stamp
+	common      *Group
+	commonStamp stamp
+	cache       *lru
+
+	hits      int64
+	misses    int64
+	evictions int64
 }
 
-// New 创建引擎并尽力加载一次词典文件。
-// 文件缺失或损坏都不会导致构造失败（只是没有词典），以保证服务可用性。
-func New(path string, log *slog.Logger) *Engine {
+// New 创建引擎：确保目录存在、迁移旧格式、建立初版索引。
+func New(opts Options) *Engine {
+	log := opts.Log
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
-	e := &Engine{
-		path:   path,
-		log:    log.With("component", "dict", "path", path),
-		groups: map[string]Group{},
+	dir := opts.Dir
+	if dir == "" {
+		dir = "/dict"
 	}
-	e.load()
+	capacity := opts.Capacity
+	if capacity <= 0 {
+		capacity = 64
+	}
+	e := &Engine{
+		dir:    dir,
+		legacy: opts.LegacyPath,
+		log:    log.With("component", "dict", "dir", dir),
+		idx:    map[string]string{},
+		cache:  newLRU(capacity),
+	}
+	if err := os.MkdirAll(e.groupsDir(), 0o755); err != nil {
+		e.log.Error("无法创建词典目录，将只读运行", "err", err)
+	}
+	e.importLegacy()
+
+	e.mu.Lock()
+	e.refreshIndexLocked(true)
+	e.mu.Unlock()
+
+	e.loadCommon()
+	e.log.Info("词典就绪",
+		"groups", len(e.indexSnapshot()), "common_vocab", len(e.Common().Vocab),
+		"common_replace", len(e.Common().Replace), "cache_capacity", capacity)
 	return e
 }
 
-// Path 返回词典文件路径。
-func (e *Engine) Path() string { return e.path }
+// Dir 返回词典根目录。
+func (e *Engine) Dir() string { return e.dir }
 
-// Names 返回当前所有分组名（已排序）。
+// ---------------------------------------------------------------- 查询
+
+// Names 返回所有分组名（按字典序）。
 func (e *Engine) Names() []string {
-	e.maybeReload()
 	e.mu.RLock()
-	defer e.mu.RUnlock()
-	return sortedNames(e.groups)
+	idx := e.indexSnapshotLocked()
+	e.mu.RUnlock()
+	names := make([]string, 0, len(idx))
+	for name := range idx {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
 }
 
-// Summary 返回所有分组的摘要统计。
-func (e *Engine) Summary() (map[string]GroupStat, []string) {
-	e.maybeReload()
+// Common 返回常用词典（跨应用，始终生效）。
+func (e *Engine) Common() Group {
+	if g := e.loadCommon(); g != nil {
+		return cloneGroup(*g)
+	}
+	return Group{Vocab: []string{}, Replace: []Pair{}}
+}
+
+// Stats 返回缓存与索引的运行状态。
+func (e *Engine) Stats() CacheStats {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	out := make(map[string]GroupStat, len(e.groups))
-	for name, g := range e.groups {
+	return CacheStats{
+		Capacity:  e.cache.capacity,
+		Loaded:    e.cache.len(),
+		Total:     len(e.idx),
+		Hits:      e.hits,
+		Misses:    e.misses,
+		Evictions: e.evictions,
+	}
+}
+
+// Summary 返回每个分组的规则数（O(分组数)，会逐个加载，仅供治理面板使用）。
+func (e *Engine) Summary() (map[string]GroupStat, []string) {
+	names := e.Names()
+	out := make(map[string]GroupStat, len(names))
+	for _, name := range names {
+		g, err := e.loadGroup(name)
+		if err != nil {
+			continue
+		}
 		out[name] = GroupStat{Replace: len(g.Replace), Vocab: len(g.Vocab)}
 	}
-	return out, sortedNames(e.groups)
+	return out, names
 }
 
-// View 返回请求分组合并后的生效内容；不存在的分组名被忽略。
+// View 返回"常用词典 + 请求分组"合并后的生效内容；不存在的分组名被忽略。
 func (e *Engine) View(groups []string) View {
-	e.maybeReload()
-	e.mu.RLock()
-	defer e.mu.RUnlock()
-	return e.viewLocked(groups)
+	sources := make([]Group, 0, len(groups)+1)
+	if c := e.loadCommon(); c != nil {
+		sources = append(sources, *c)
+	}
+
+	v := View{Groups: []string{}, Replace: []Pair{}, Vocab: []string{}}
+	seen := make(map[string]bool, len(groups))
+	for _, name := range groups {
+		if seen[name] {
+			continue
+		}
+		g, err := e.loadGroup(name)
+		if err != nil {
+			continue
+		}
+		seen[name] = true
+		v.Groups = append(v.Groups, name)
+		sources = append(sources, *g)
+	}
+
+	vocabSeen := make(map[string]bool)
+	ruleSeen := make(map[string]bool)
+	for _, g := range sources {
+		for _, w := range g.Vocab {
+			if w == "" || vocabSeen[w] {
+				continue
+			}
+			vocabSeen[w] = true
+			v.Vocab = append(v.Vocab, w)
+		}
+		for _, p := range g.Replace {
+			key := p.From + "\x00" + p.To
+			if p.From == "" || ruleSeen[key] {
+				continue
+			}
+			ruleSeen[key] = true
+			v.Replace = append(v.Replace, p)
+		}
+	}
+
+	// 长 key 优先（"主卧室" 先于 "主卧"）；同长时词频高的先来，最后按字典序保证稳定。
+	sort.SliceStable(v.Replace, func(i, j int) bool {
+		a, b := v.Replace[i], v.Replace[j]
+		if la, lb := len([]rune(a.From)), len([]rune(b.From)); la != lb {
+			return la > lb
+		}
+		if a.Freq != b.Freq {
+			return a.Freq > b.Freq
+		}
+		return a.From < b.From
+	})
+	return v
 }
 
-// Vocab 返回请求分组合并后的词表（已去重，保持请求顺序）。
-func (e *Engine) Vocab(groups []string) []string {
-	return e.View(groups).Vocab
-}
+// Vocab 返回合并后的词表。
+func (e *Engine) Vocab(groups []string) []string { return e.View(groups).Vocab }
 
-// Apply 对转写结果应用 replace 规则，并去掉尾部标点（DESIGN.md §5.4）。
+// Apply 对文本套用替换规则并去掉尾部标点（DESIGN.md §5.4）。
 func (e *Engine) Apply(groups []string, text string) string {
 	out, _ := e.ApplyDetailed(groups, text)
 	return out
 }
 
-// ApplyDetailed 同 Apply，并额外返回“实际命中”的替换规则（按应用顺序）。
-//
-// 用于 POST /dict/apply：调用方拿到模型原始输出后，可以再按当时才知道的场景
-// 套一次替换，而不必重新跑模型。
+// ApplyDetailed 同 Apply，并返回命中的规则（用于两段式试算）。
 func (e *Engine) ApplyDetailed(groups []string, text string) (string, []Pair) {
 	v := e.View(groups)
 	out := text
@@ -161,192 +308,405 @@ func (e *Engine) ApplyDetailed(groups []string, text string) (string, []Pair) {
 
 // Get 返回单个分组的副本。
 func (e *Engine) Get(name string) (Group, bool) {
-	e.maybeReload()
-	e.mu.RLock()
-	defer e.mu.RUnlock()
-	g, ok := e.groups[name]
-	return cloneGroup(g), ok
+	g, err := e.loadGroup(name)
+	if err != nil {
+		return Group{Vocab: []string{}, Replace: []Pair{}}, false
+	}
+	return cloneGroup(*g), true
 }
 
-// Put 整体替换一个分组（幂等）并落盘，返回剩余分组名。
+// ---------------------------------------------------------------- 治理：写
+
+// Put 整体替换一个分组（幂等），返回当前分组名列表。
 func (e *Engine) Put(name string, g Group) ([]string, error) {
-	if !groupNameRe.MatchString(name) {
-		return nil, fmt.Errorf("%w: %q 只允许 [A-Za-z0-9_-] 且长度 1..%d", ErrInvalidGroupName, name, maxGroupNameLen)
+	if err := validateGroupName(name); err != nil {
+		return nil, err
 	}
 	norm, err := normalizeGroup(g)
 	if err != nil {
 		return nil, err
 	}
-
-	e.mu.Lock()
-	defer e.mu.Unlock()
-
-	next := make(map[string]Group, len(e.groups)+1)
-	for k, v := range e.groups {
-		next[k] = v
-	}
-	next[name] = norm
-	if err := e.writeLocked(next); err != nil {
+	if err := writeGroupFile(e.groupPath(name), norm); err != nil {
 		return nil, err
 	}
-	return sortedNames(e.groups), nil
+	e.storeInCache(name, norm)
+	e.log.Info("分组已写入", "group", name, "vocab", len(norm.Vocab), "replace", len(norm.Replace))
+	return e.Names(), nil
 }
 
-// Delete 删除一个分组；分组不存在时同样返回成功（幂等）。
+// Patch 对分组做增量修改：只动指定的词/规则，不覆盖其他内容。
+func (e *Engine) Patch(name string, p Patch) (Group, error) {
+	if err := validateGroupName(name); err != nil {
+		return Group{}, err
+	}
+	cur, err := e.loadGroup(name)
+	if err != nil && !errors.Is(err, ErrGroupNotFound) {
+		return Group{}, err
+	}
+	base := Group{Vocab: []string{}, Replace: []Pair{}}
+	if cur != nil {
+		base = cloneGroup(*cur)
+	}
+
+	next := applyPatch(base, p)
+	norm, err := normalizeGroup(next)
+	if err != nil {
+		return Group{}, err
+	}
+	if err := writeGroupFile(e.groupPath(name), norm); err != nil {
+		return Group{}, err
+	}
+	e.storeInCache(name, norm)
+	e.log.Info("分组已增量修改", "group", name,
+		"add_vocab", len(p.AddVocab), "remove_vocab", len(p.RemoveVocab),
+		"add_replace", len(p.AddReplace), "remove_replace", len(p.RemoveReplace))
+	return cloneGroup(norm), nil
+}
+
+// Delete 删除分组（幂等）。
 func (e *Engine) Delete(name string) ([]string, error) {
-	if !groupNameRe.MatchString(name) {
-		return nil, fmt.Errorf("%w: %q 只允许 [A-Za-z0-9_-] 且长度 1..%d", ErrInvalidGroupName, name, maxGroupNameLen)
-	}
-
-	e.mu.Lock()
-	defer e.mu.Unlock()
-
-	if _, ok := e.groups[name]; !ok {
-		return sortedNames(e.groups), nil
-	}
-	next := make(map[string]Group, len(e.groups))
-	for k, v := range e.groups {
-		if k == name {
-			continue
-		}
-		next[k] = v
-	}
-	if err := e.writeLocked(next); err != nil {
+	if err := validateGroupName(name); err != nil {
 		return nil, err
 	}
-	return sortedNames(e.groups), nil
+	path, ok := e.pathFor(name)
+	if ok {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("dict: 删除 %s 失败: %w", path, err)
+		}
+	}
+	e.mu.Lock()
+	delete(e.idx, name)
+	e.cache.remove(name)
+	e.mu.Unlock()
+	e.log.Info("分组已删除", "group", name)
+	return e.Names(), nil
+}
+
+// Import 批量写入。mode=replace 时先删除快照里没有的分组（危险操作，需显式指定）。
+func (e *Engine) Import(s Snapshot, mode string) ([]string, error) {
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	if mode == "" {
+		mode = "merge"
+	}
+	if mode != "merge" && mode != "replace" {
+		return nil, fmt.Errorf("%w: mode 只支持 merge / replace", ErrInvalidGroup)
+	}
+
+	written := 0
+	for name, g := range s.Groups {
+		if err := validateGroupName(name); err != nil {
+			return nil, err
+		}
+		norm, err := normalizeGroup(g)
+		if err != nil {
+			return nil, fmt.Errorf("group %s: %w", name, err)
+		}
+		if err := writeGroupFile(e.groupPath(name), norm); err != nil {
+			return nil, err
+		}
+		e.storeInCache(name, norm)
+		written++
+	}
+
+	if s.Common != nil {
+		norm, err := normalizeGroup(*s.Common)
+		if err != nil {
+			return nil, fmt.Errorf("common: %w", err)
+		}
+		if err := writeGroupFile(e.commonPath(), norm); err != nil {
+			return nil, err
+		}
+		e.mu.Lock()
+		g := norm
+		e.common = &g
+		e.commonStamp, _ = statFile(e.commonPath())
+		e.mu.Unlock()
+	}
+
+	removed := 0
+	if mode == "replace" {
+		for _, name := range e.Names() {
+			if _, keep := s.Groups[name]; keep {
+				continue
+			}
+			if _, err := e.Delete(name); err != nil {
+				return nil, err
+			}
+			removed++
+		}
+	}
+	e.log.Info("词典已导入", "written", written, "removed", removed, "mode", mode)
+	return e.Names(), nil
+}
+
+// Export 导出整份词典（含常用词典）。
+func (e *Engine) Export() (Snapshot, error) {
+	out := Snapshot{Groups: map[string]Group{}}
+	if c := e.loadCommon(); c != nil {
+		g := cloneGroup(*c)
+		out.Common = &g
+	}
+	for _, name := range e.Names() {
+		g, err := e.loadGroup(name)
+		if err != nil {
+			return Snapshot{}, err
+		}
+		out.Groups[name] = cloneGroup(*g)
+	}
+	return out, nil
+}
+
+// Search 在分组里搜词/规则。query 为空返回错误；groups 为空表示全量（逐文件流式扫描）。
+func (e *Engine) Search(query string, groups []string, limit int) ([]SearchHit, error) {
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return nil, fmt.Errorf("%w: query 不能为空", ErrInvalidGroup)
+	}
+	if limit <= 0 || limit > 500 {
+		limit = defaultLimit
+	}
+	needle := strings.ToLower(q)
+
+	targets := groups
+	if len(targets) == 0 {
+		targets = e.Names()
+	}
+
+	hits := make([]SearchHit, 0, 16)
+	for _, name := range targets {
+		path, ok := e.pathFor(name)
+		if !ok {
+			continue
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		// 先做字节级预筛，避免为不相关的分组付 JSON 解析成本。
+		if !bytes.Contains(bytes.ToLower(raw), []byte(needle)) {
+			continue
+		}
+		g, err := readGroupFile(path)
+		if err != nil {
+			continue
+		}
+		for _, w := range g.Vocab {
+			if strings.Contains(strings.ToLower(w), needle) {
+				hits = append(hits, SearchHit{Group: name, Type: "vocab", Word: w})
+			}
+		}
+		for _, p := range g.Replace {
+			if strings.Contains(strings.ToLower(p.From), needle) ||
+				strings.Contains(strings.ToLower(p.To), needle) {
+				hits = append(hits, SearchHit{Group: name, Type: "replace", From: p.From, To: p.To, Freq: p.Freq})
+			}
+		}
+		if len(hits) >= limit {
+			return hits[:limit], nil
+		}
+	}
+	return hits, nil
+}
+
+// Rebuild 重建索引：重新扫描目录、校验每个文件、清理失效缓存项。
+func (e *Engine) Rebuild() (RebuildReport, error) {
+	started := time.Now()
+
+	e.mu.Lock()
+	e.refreshIndexLocked(true)
+	idx := e.indexSnapshotLocked()
+	e.mu.Unlock()
+
+	rep := RebuildReport{Groups: len(idx), Invalid: []string{}, Pruned: []string{}}
+	for name, path := range idx {
+		if _, err := readGroupFile(path); err != nil {
+			rep.Invalid = append(rep.Invalid, name)
+			e.log.Warn("分组文件无效", "group", name, "err", err)
+		}
+	}
+	sort.Strings(rep.Invalid)
+
+	e.mu.Lock()
+	for _, name := range e.cache.names() {
+		if _, ok := e.idx[name]; !ok {
+			e.cache.remove(name)
+			rep.Pruned = append(rep.Pruned, name)
+		}
+	}
+	e.mu.Unlock()
+
+	rep.TookMS = time.Since(started).Milliseconds()
+	e.log.Info("索引已重建", "groups", rep.Groups, "invalid", len(rep.Invalid),
+		"pruned", len(rep.Pruned), "took_ms", rep.TookMS)
+	return rep, nil
 }
 
 // ---------------------------------------------------------------- 内部实现
 
-// viewLocked 要求调用方已持有读锁或写锁。
-func (e *Engine) viewLocked(groups []string) View {
-	seen := make(map[string]bool, len(groups))
-	v := View{Groups: []string{}, Replace: []Pair{}, Vocab: []string{}}
-
-	vocabSeen := map[string]bool{}
-	pairSeen := map[Pair]bool{}
-
-	for _, name := range groups {
-		if seen[name] {
-			continue
-		}
-		g, ok := e.groups[name]
-		if !ok {
-			continue // 无效分组名被忽略（DESIGN.md §4.3）
-		}
-		seen[name] = true
-		v.Groups = append(v.Groups, name)
-
-		for _, w := range g.Vocab {
-			if w == "" || vocabSeen[w] {
-				continue
-			}
-			vocabSeen[w] = true
-			v.Vocab = append(v.Vocab, w)
-		}
-		for _, p := range g.Replace {
-			if p.From == "" || pairSeen[p] {
-				continue
-			}
-			pairSeen[p] = true
-			v.Replace = append(v.Replace, p)
-		}
-	}
-
-	// 长 key 优先，避免 "主卧" 抢先匹配 "主卧室"。
-	sort.SliceStable(v.Replace, func(i, j int) bool {
-		return len([]rune(v.Replace[i].From)) > len([]rune(v.Replace[j].From))
-	})
-	return v
+func (e *Engine) indexSnapshot() map[string]string {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.indexSnapshotLocked()
 }
 
-func (e *Engine) writeLocked(next map[string]Group) error {
-	doc := fileDoc{Groups: next, DefaultGroups: e.defaults}
-	if doc.Groups == nil {
-		doc.Groups = map[string]Group{}
+func (e *Engine) indexSnapshotLocked() map[string]string {
+	out := make(map[string]string, len(e.idx))
+	for k, v := range e.idx {
+		out[k] = v
 	}
-	if doc.DefaultGroups == nil {
-		doc.DefaultGroups = []string{}
+	return out
+}
+
+// refreshIndexLocked 在目录 stamp 变化或强制时重扫；调用方需持锁。
+func (e *Engine) refreshIndexLocked(force bool) {
+	st, _ := statFile(e.groupsDir())
+	if !force && st == e.idxStamp {
+		return
 	}
-	data, err := json.MarshalIndent(doc, "", "  ")
+	idx, err := listGroupFiles(e.groupsDir())
 	if err != nil {
-		return fmt.Errorf("dict: 序列化词典失败: %w", err)
+		e.log.Error("扫描分组目录失败", "err", err)
+		return
 	}
-	data = append(data, '\n')
-	if err := writeAtomic(e.path, data); err != nil {
-		return err
+	e.idx = idx
+	e.idxStamp = st
+}
+
+// pathFor 返回分组文件路径；索引里没有时强制刷新一次（文件可能是外部新增的）。
+func (e *Engine) pathFor(name string) (string, bool) {
+	e.mu.RLock()
+	p, ok := e.idx[name]
+	e.mu.RUnlock()
+	if ok {
+		return p, true
 	}
-	e.groups = next
-	e.stamp, _ = statFile(e.path)
-	e.log.Info("词典已写入", "groups", len(next))
+	e.mu.Lock()
+	e.refreshIndexLocked(true)
+	p, ok = e.idx[name]
+	e.mu.Unlock()
+	return p, ok
+}
+
+// loadGroup 按需加载一个分组；命中 LRU 且文件未变则直接用缓存。
+func (e *Engine) loadGroup(name string) (*Group, error) {
+	path, ok := e.pathFor(name)
+	if !ok {
+		return nil, fmt.Errorf("%w: %s", ErrGroupNotFound, name)
+	}
+	st, _ := statFile(path)
+
+	e.mu.Lock()
+	if ent := e.cache.get(name); ent != nil && st.exists && ent.stamp == st {
+		e.hits++
+		g := ent.group
+		e.mu.Unlock()
+		return &g, nil
+	}
+	e.misses++
+	e.mu.Unlock()
+
+	g, err := readGroupFile(path)
+	if err != nil {
+		return nil, err
+	}
+	e.mu.Lock()
+	if evicted := e.cache.put(&cacheEntry{name: name, group: g, stamp: st}); evicted != "" {
+		e.evictions++
+	}
+	e.mu.Unlock()
+	return &g, nil
+}
+
+// loadCommon 读取常用词典（mtime 变化时重载）。
+func (e *Engine) loadCommon() *Group {
+	path := e.commonPath()
+	st, _ := statFile(path)
+
+	e.mu.RLock()
+	if !st.exists {
+		e.mu.RUnlock()
+		return nil
+	}
+	if e.common != nil && e.commonStamp == st {
+		g := *e.common
+		e.mu.RUnlock()
+		return &g
+	}
+	e.mu.RUnlock()
+
+	g, err := readGroupFile(path)
+	if err != nil {
+		e.log.Error("常用词典解析失败，沿用上一版", "err", err)
+		e.mu.RLock()
+		defer e.mu.RUnlock()
+		if e.common == nil {
+			return nil
+		}
+		c := *e.common
+		return &c
+	}
+
+	e.mu.Lock()
+	e.common = &g
+	e.commonStamp = st
+	e.mu.Unlock()
+	return &g
+}
+
+func (e *Engine) storeInCache(name string, g Group) {
+	path := e.groupPath(name)
+	st, _ := statFile(path)
+	e.mu.Lock()
+	if evicted := e.cache.put(&cacheEntry{name: name, group: g, stamp: st}); evicted != "" {
+		e.evictions++
+	}
+	e.idx[name] = path
+	e.idxStamp, _ = statFile(e.groupsDir())
+	e.mu.Unlock()
+}
+
+func validateGroupName(name string) error {
+	if !groupNameRe.MatchString(name) {
+		return fmt.Errorf("%w: %q 只允许 [A-Za-z0-9_-] 且长度 1..%d", ErrInvalidGroupName, name, maxGroupNameLen)
+	}
 	return nil
 }
 
-func (e *Engine) load() {
-	st, _ := statFile(e.path)
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.stamp = st
-	if !st.exists {
-		e.log.Warn("词典文件不存在，以空词典启动（可用 PUT /dict/{group} 创建）")
-		return
-	}
-	doc, err := readDoc(e.path)
-	if err != nil {
-		// 损坏的词典不影响服务（验收 A6）。
-		e.log.Error("词典文件解析失败，沿用上一版（当前为空）", "err", err)
-		return
-	}
-	e.apply(doc)
-	e.log.Info("词典已加载", "groups", len(e.groups))
-}
+func applyPatch(g Group, p Patch) Group {
+	out := cloneGroup(g)
 
-func (e *Engine) maybeReload() {
-	st, _ := statFile(e.path)
-	e.mu.RLock()
-	same := e.stamp == st
-	e.mu.RUnlock()
-	if same {
-		return
+	if len(p.RemoveVocab) > 0 {
+		drop := make(map[string]bool, len(p.RemoveVocab))
+		for _, w := range p.RemoveVocab {
+			drop[strings.TrimSpace(w)] = true
+		}
+		kept := out.Vocab[:0]
+		for _, w := range out.Vocab {
+			if !drop[w] {
+				kept = append(kept, w)
+			}
+		}
+		out.Vocab = kept
 	}
+	out.Vocab = append(out.Vocab, p.AddVocab...)
 
-	// 重新读取。解析失败时只更新 stamp，避免每次请求都重复报错。
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.stamp = st
-	if !st.exists {
-		if len(e.groups) > 0 {
-			e.groups = map[string]Group{}
-			e.log.Warn("词典文件被删除，词典已清空")
+	if len(p.RemoveReplace) > 0 {
+		type key struct{ from, to string }
+		drop := make(map[key]bool, len(p.RemoveReplace))
+		for _, r := range p.RemoveReplace {
+			drop[key{strings.TrimSpace(r.From), strings.TrimSpace(r.To)}] = true
 		}
-		return
-	}
-	doc, err := readDoc(e.path)
-	if err != nil {
-		e.log.Error("词典文件解析失败，沿用上一版", "err", err)
-		return
-	}
-	e.apply(doc)
-	e.log.Info("词典已热加载", "groups", len(e.groups))
-}
-
-func (e *Engine) apply(doc *fileDoc) {
-	groups := make(map[string]Group, len(doc.Groups))
-	for name, g := range doc.Groups {
-		if !groupNameRe.MatchString(name) {
-			e.log.Warn("跳过非法分组名", "group", name)
-			continue
+		kept := out.Replace[:0]
+		for _, r := range out.Replace {
+			if drop[key{r.From, ""}] || drop[key{r.From, r.To}] {
+				continue
+			}
+			kept = append(kept, r)
 		}
-		norm, err := normalizeGroup(g)
-		if err != nil {
-			e.log.Warn("跳过非法的分组内容", "group", name, "err", err)
-			continue
-		}
-		groups[name] = norm
+		out.Replace = kept
 	}
-	e.groups = groups
-	e.defaults = append([]string(nil), doc.DefaultGroups...)
+	out.Replace = append(out.Replace, p.AddReplace...)
+	return out
 }
 
 func normalizeGroup(g Group) (Group, error) {
@@ -370,6 +730,8 @@ func normalizeGroup(g Group) (Group, error) {
 		seen[w] = true
 		out.Vocab = append(out.Vocab, w)
 	}
+
+	ruleIdx := make(map[string]int, len(g.Replace))
 	for _, p := range g.Replace {
 		from := strings.TrimSpace(p.From)
 		to := strings.TrimSpace(p.To)
@@ -379,7 +741,22 @@ func normalizeGroup(g Group) (Group, error) {
 		if len([]rune(from)) > maxWordRunes || len([]rune(to)) > maxWordRunes {
 			return Group{}, fmt.Errorf("%w: replace 规则超过 %d 字", ErrInvalidGroup, maxWordRunes)
 		}
-		out.Replace = append(out.Replace, Pair{From: from, To: to})
+		freq := p.Freq
+		if freq < 0 {
+			freq = 0
+		}
+		if freq > maxFreq {
+			freq = maxFreq
+		}
+		key := from + "\x00" + to
+		if i, ok := ruleIdx[key]; ok {
+			if freq > out.Replace[i].Freq { // 同一规则重复出现时保留更高词频
+				out.Replace[i].Freq = freq
+			}
+			continue
+		}
+		ruleIdx[key] = len(out.Replace)
+		out.Replace = append(out.Replace, Pair{From: from, To: to, Freq: freq})
 	}
 	return out, nil
 }
@@ -392,25 +769,10 @@ func TrimTrailingPunct(s string) string {
 
 func cloneGroup(g Group) Group {
 	out := Group{
-		Vocab:   append([]string(nil), g.Vocab...),
-		Replace: append([]Pair(nil), g.Replace...),
-	}
-	if out.Vocab == nil {
-		out.Vocab = []string{}
-	}
-	if out.Replace == nil {
-		out.Replace = []Pair{}
+		Vocab:   append([]string{}, g.Vocab...),
+		Replace: append([]Pair{}, g.Replace...),
 	}
 	return out
-}
-
-func sortedNames(groups map[string]Group) []string {
-	names := make([]string, 0, len(groups))
-	for k := range groups {
-		names = append(names, k)
-	}
-	sort.Strings(names)
-	return names
 }
 
 func statFile(path string) (stamp, error) {
@@ -422,56 +784,4 @@ func statFile(path string) (stamp, error) {
 		return stamp{}, err
 	}
 	return stamp{exists: true, size: st.Size(), modTime: st.ModTime()}, nil
-}
-
-func readDoc(path string) (*fileDoc, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
-	}
-	var doc fileDoc
-	if err := json.Unmarshal(data, &doc); err != nil {
-		return nil, fmt.Errorf("dict: 解析 %s 失败: %w", filepath.Base(path), err)
-	}
-	if doc.Groups == nil {
-		doc.Groups = map[string]Group{}
-	}
-	return &doc, nil
-}
-
-// writeAtomic 以"临时文件 + fsync + rename"的方式原子替换目标文件。
-func writeAtomic(path string, data []byte) error {
-	dir := filepath.Dir(path)
-	f, err := os.CreateTemp(dir, ".stt-dict-*.tmp")
-	if err != nil {
-		return fmt.Errorf("dict: 无法在 %s 创建临时文件: %w", dir, err)
-	}
-	tmp := f.Name()
-	defer func() {
-		if tmp != "" {
-			_ = os.Remove(tmp)
-		}
-	}()
-
-	if _, err := f.Write(data); err != nil {
-		f.Close()
-		return fmt.Errorf("dict: 写入临时文件失败: %w", err)
-	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		return fmt.Errorf("dict: fsync 失败: %w", err)
-	}
-	if err := f.Close(); err != nil {
-		return fmt.Errorf("dict: 关闭临时文件失败: %w", err)
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		return fmt.Errorf("dict: rename 到 %s 失败: %w", path, err)
-	}
-	tmp = ""
-
-	if d, err := os.Open(dir); err == nil {
-		_ = d.Sync()
-		_ = d.Close()
-	}
-	return nil
 }

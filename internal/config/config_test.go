@@ -18,8 +18,11 @@ func TestDefaults(t *testing.T) {
 	if c.ModelsDir != "/models" || c.Device != "GPU" || c.Port != "8788" || c.Bind != "127.0.0.1" {
 		t.Fatalf("默认值不对: %+v", c)
 	}
-	if c.DictPath != filepath.Join("/models", "stt-dict.json") {
-		t.Fatalf("DictPath = %q", c.DictPath)
+	if c.Dict != filepath.Join("/models", "stt-dict.json") {
+		t.Fatalf("Dict = %q", c.Dict)
+	}
+	if c.DictDir != "/dict" || c.DictCache != 64 {
+		t.Fatalf("词典配置不对: dir=%q cache=%d", c.DictDir, c.DictCache)
 	}
 	if c.LockPath != "/tmp/stt-gpu-server.lock" {
 		t.Fatalf("LockPath = %q", c.LockPath)

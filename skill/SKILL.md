@@ -72,15 +72,45 @@ sttctl dict apply --group home --text "关闭主握的空调。"
 
 **不要**为了选对热词而提前猜语义场景：猜错会把无关词表塞进 `initial_prompt`，反而降低准确率。
 
-## 词典维护
+## 词典维护（治理）
+
+治理的原则：**先搜、再小步改、最后试算**。不要一上来就整组覆盖。
 
 ```bash
-sttctl dict                                        # 所有分组摘要
-sttctl dict get home                               # 该组生效的 vocab / replace
-sttctl dict put home --vocab 主卧,除湿 --replace 主握=主卧
-sttctl dict put work --file work.json              # 整组 JSON 覆盖
-sttctl dict del home                               # 幂等删除
+# 1) 先看有没有现成的（避免重复添加、避免两个组打架）
+sttctl dict search 主握
+
+# 2) 小步改：只加/删这一条，不动组里其他内容
+sttctl dict add  home --replace 小男瓜=小南瓜
+sttctl dict add  home --vocab 扫地机
+sttctl dict rm   home --replace 小男瓜          # 写 from 就删掉整条
+
+# 3) 试算：不落库，先看效果
+sttctl dict apply --group home --text "打开小男瓜"
+
+# 4) 确实要整组重写时才用 put（会覆盖整组）
+sttctl dict put work --file work.json
+
+sttctl dict get home         # 看该组当前生效的 vocab / replace
+sttctl dict                  # 所有分组
+sttctl dict del home         # 幂等删除
 ```
+
+运维/回滚：
+
+```bash
+sttctl dict stats                      # 分组数 / 缓存命中 / 淘汰，看是不是该重建
+sttctl dict rebuild                    # 重扫目录、校验文件、清失效缓存
+sttctl dict export --out dict.json     # 备份（含常用词典）
+sttctl dict import --file dict.json    # 恢复；默认 merge，--mode replace 才会全删重建
+```
+
+约定：
+
+- **常用词典**（服务端 `common.json`）跨应用生效，写好一次到处能用；不确定放哪时先放这里试
+- 分组名用"应用/使用者"（`hermes-home`、`member-zhangsan`），不要用语义场景
+- 同一错字两个组都有规则时，`freq` 大的优先；可以给它加 `freq`
+- 改完不需要重启：文件变化会按 `mtime` 自动热加载
 
 - `vocab` → 拼进 `initial_prompt`，引导模型认识这些词（建议 ≤80 词）
 - `replace` → 对结果做确定性字符串替换，只处理"已经观察到的固定错字"

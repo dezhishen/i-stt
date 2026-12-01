@@ -15,6 +15,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -84,6 +85,8 @@ type Health struct {
 type DictPair struct {
 	From string `json:"from"`
 	To   string `json:"to"`
+	// Freq 是词频先验（越大越先被采用），可选。
+	Freq int `json:"freq,omitempty"`
 }
 
 // DictGroup 是一个词典分组的内容。
@@ -99,15 +102,60 @@ type DictStat struct {
 }
 
 // DictView 同时承载 GET /dict 的两种响应形态：
-//   - 不带 groups：Available + Hint
-//   - 带 groups：Groups + Replace + Vocab + PromptChars
+//   - 不带 groups：Names + Common + Cache（摘要，不逐个加载分组）
+//   - 带 groups：Groups + Replace + Vocab + PromptChars（生效视图）
 type DictView struct {
 	Groups      []string            `json:"groups,omitempty"`
 	Replace     []DictPair          `json:"replace,omitempty"`
 	Vocab       []string            `json:"vocab,omitempty"`
 	PromptChars int                 `json:"prompt_chars,omitempty"`
+	Names       []string            `json:"names,omitempty"`
+	Common      *DictStat           `json:"common,omitempty"`
+	Cache       *DictCacheStats     `json:"cache,omitempty"`
 	Available   map[string]DictStat `json:"available,omitempty"`
 	Hint        string              `json:"hint,omitempty"`
+}
+
+// DictCacheStats 是按需加载缓存的运行状态。
+type DictCacheStats struct {
+	Capacity  int   `json:"capacity"`
+	Loaded    int   `json:"loaded"`
+	Total     int   `json:"total"`
+	Hits      int64 `json:"hits"`
+	Misses    int64 `json:"misses"`
+	Evictions int64 `json:"evictions"`
+}
+
+// DictPatch 是对单个分组的增量修改（无需先读全量）。
+type DictPatch struct {
+	AddVocab      []string   `json:"add_vocab,omitempty"`
+	RemoveVocab   []string   `json:"remove_vocab,omitempty"`
+	AddReplace    []DictPair `json:"add_replace,omitempty"`
+	RemoveReplace []DictPair `json:"remove_replace,omitempty"`
+}
+
+// DictSnapshot 是整份词典（导出 / 导入）。
+type DictSnapshot struct {
+	Common *DictGroup           `json:"common,omitempty"`
+	Groups map[string]DictGroup `json:"groups"`
+}
+
+// DictSearchHit 是一条搜索命中。
+type DictSearchHit struct {
+	Group string `json:"group"`
+	Type  string `json:"type"`
+	Word  string `json:"word,omitempty"`
+	From  string `json:"from,omitempty"`
+	To    string `json:"to,omitempty"`
+	Freq  int    `json:"freq,omitempty"`
+}
+
+// DictRebuildReport 是索引重建结果。
+type DictRebuildReport struct {
+	Groups  int      `json:"groups"`
+	Invalid []string `json:"invalid"`
+	Pruned  []string `json:"pruned"`
+	TookMS  int64    `json:"took_ms"`
 }
 
 // ---------------------------------------------------------------- Client
@@ -231,6 +279,57 @@ func (c *Client) PutDictGroup(ctx context.Context, name string, body DictGroup) 
 // DeleteDictGroup 删除一个分组（分组不存在时也返回成功）。
 func (c *Client) DeleteDictGroup(ctx context.Context, name string) error {
 	return c.do(ctx, http.MethodDelete, "/dict/"+url.PathEscape(name), nil, nil)
+}
+
+// PatchDictGroup 增量修改一个分组（加/删词与规则），不覆盖其他内容。
+func (c *Client) PatchDictGroup(ctx context.Context, name string, p DictPatch) error {
+	return c.do(ctx, http.MethodPatch, "/dict/"+url.PathEscape(name), p, nil)
+}
+
+// SearchDict 跳分组搜词/规则。groups 为空表示全量搜（服务端逐文件预筛）。
+func (c *Client) SearchDict(ctx context.Context, query string, groups []string, limit int) ([]DictSearchHit, error) {
+	q := url.Values{}
+	q.Set("q", query)
+	if len(groups) > 0 {
+		q.Set("groups", strings.Join(groups, ","))
+	}
+	if limit > 0 {
+		q.Set("limit", strconv.Itoa(limit))
+	}
+	var out struct {
+		Hits []DictSearchHit `json:"hits"`
+	}
+	if err := c.do(ctx, http.MethodGet, "/dict/search?"+q.Encode(), nil, &out); err != nil {
+		return nil, err
+	}
+	return out.Hits, nil
+}
+
+// ExportDict 导出整份词典（备份 / 迁移 / 交给大模型查看全貌）。
+func (c *Client) ExportDict(ctx context.Context) (*DictSnapshot, error) {
+	var out DictSnapshot
+	if err := c.do(ctx, http.MethodGet, "/dict/export", nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// ImportDict 批量导入。mode 为 "merge"（默认，只覆盖给出的分组）或 "replace"（删除快照外的分组）。
+func (c *Client) ImportDict(ctx context.Context, snap DictSnapshot, mode string) error {
+	body := struct {
+		Mode string `json:"mode,omitempty"`
+		DictSnapshot
+	}{Mode: mode, DictSnapshot: snap}
+	return c.do(ctx, http.MethodPost, "/dict/import", body, nil)
+}
+
+// RebuildDict 重建索引（重扫目录、校验文件、清理失效缓存）。
+func (c *Client) RebuildDict(ctx context.Context) (*DictRebuildReport, error) {
+	var out DictRebuildReport
+	if err := c.do(ctx, http.MethodPost, "/dict/rebuild", nil, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
 }
 
 // ---------------------------------------------------------------- 内部实现

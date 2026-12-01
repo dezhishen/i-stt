@@ -34,8 +34,10 @@ type Config struct {
 	Port string // STT_PORT
 
 	// 词典
-	DictPath string // STT_DICT
-	Prompt   string // STT_PROMPT
+	DictDir   string // STT_DICT_DIR：分组文件目录（一组成员一个文件）
+	Dict      string // STT_DICT：v1 单文件词典，存在时一次性迁移
+	DictCache int    // STT_DICT_CACHE：按需加载的 LRU 容量（分组数）
+	Prompt    string // STT_PROMPT
 	// DefaultGroups 是请求既没带 groups 也没带 app 时使用的分组（STT_DEFAULT_GROUPS）。
 	// 留空则保持“不带分组 = 不启用词典”的老语义。
 	DefaultGroups []string
@@ -62,16 +64,23 @@ func Load() (*Config, error) {
 		Device:      strings.ToUpper(env("STT_DEVICE", "GPU")),
 		Bind:        env("STT_BIND", "127.0.0.1"),
 		Port:        env("STT_PORT", "8788"),
+		DictDir:     env("STT_DICT_DIR", "/dict"),
 		Prompt:      env("STT_PROMPT", defaultPrompt),
 		LockPath:    env("STT_LOCK", "/tmp/stt-gpu-server.lock"),
 		FFmpeg:      env("STT_FFMPEG", "ffmpeg"),
 		SilkDecoder: env("STT_SILK_DECODER", "silk_v3_decoder"),
 		LogLevel:    strings.ToLower(env("STT_LOG", "info")),
 	}
-	c.DictPath = env("STT_DICT", filepath.Join(c.ModelsDir, "stt-dict.json"))
+	c.Dict = env("STT_DICT", filepath.Join(c.ModelsDir, "stt-dict.json"))
 	c.DefaultGroups = splitList(os.Getenv("STT_DEFAULT_GROUPS"))
 
 	var err error
+	if c.DictCache, err = envInt("STT_DICT_CACHE", 64); err != nil {
+		return nil, err
+	}
+	if c.DictCache <= 0 {
+		return nil, fmt.Errorf("config: STT_DICT_CACHE 必须为正数（按需加载的分组上限）")
+	}
 	if c.Threads, err = envInt("STT_THREADS", 0); err != nil {
 		return nil, err
 	}

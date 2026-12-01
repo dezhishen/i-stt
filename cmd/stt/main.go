@@ -70,8 +70,13 @@ func run() error {
 	}
 
 	// 4) 词典（缺失/损坏都不阻断启动）
-	engine := dict.New(cfg.DictPath, log)
-	log.Info("词典就绪", "path", engine.Path(), "groups", engine.Names())
+	engine := dict.New(dict.Options{
+		Dir:        cfg.DictDir,
+		LegacyPath: cfg.Dict,
+		Capacity:   cfg.DictCache,
+		Log:        log,
+	})
+	log.Info("词典就绪", "dir", engine.Dir(), "groups", engine.Names(), "cache", engine.Stats())
 
 	// 5) 推理后端：设备不满足要求就失败，绝不静默回退 CPU
 	device, err := config.ParseDevice(cfg.Device)

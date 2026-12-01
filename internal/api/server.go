@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -71,8 +72,14 @@ func New(opts Options) *Server {
 	s.mux.HandleFunc("GET /health", s.handleHealth)
 	s.mux.HandleFunc("POST /transcribe", s.handleTranscribe)
 	s.mux.HandleFunc("GET /dict", s.handleGetDict)
+	s.mux.HandleFunc("GET /dict/export", s.handleExportDict)
+	s.mux.HandleFunc("GET /dict/stats", s.handleDictStats)
+	s.mux.HandleFunc("GET /dict/search", s.handleSearchDict)
 	s.mux.HandleFunc("POST /dict/apply", s.handleApplyDict)
+	s.mux.HandleFunc("POST /dict/import", s.handleImportDict)
+	s.mux.HandleFunc("POST /dict/rebuild", s.handleRebuildDict)
 	s.mux.HandleFunc("PUT /dict/{group}", s.handlePutDict)
+	s.mux.HandleFunc("PATCH /dict/{group}", s.handlePatchDict)
 	s.mux.HandleFunc("DELETE /dict/{group}", s.handleDeleteDict)
 	return s
 }
@@ -195,17 +202,24 @@ func (s *Server) writeAudioError(w http.ResponseWriter, err error) {
 
 // ---------------------------------------------------------------- /dict
 
+// 摘要：分组名 + 常用词典规模 + 缓存状态。分组可能很多，默认不逐个加载。
+// ?stats=1 时才返回每个分组的规则数（O(分组数)，会逐一读取文件）。
 func (s *Server) handleGetDict(w http.ResponseWriter, r *http.Request) {
-	groups := parseGroups(r.URL.Query()["groups"])
+	q := r.URL.Query()
+	groups := parseGroups(q["groups"])
 	if len(groups) == 0 {
-		available, _ := s.dict.Summary()
-		if available == nil {
-			available = map[string]dict.GroupStat{}
+		common := s.dict.Common()
+		resp := map[string]any{
+			"names":  s.dict.Names(),
+			"common": dict.GroupStat{Vocab: len(common.Vocab), Replace: len(common.Replace)},
+			"cache":  s.dict.Stats(),
+			"hint":   "用 ?groups=hermes-home 查看生效内容；?stats=1 附带每个分组的规则数",
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
-			"available": available,
-			"hint":      "用 ?groups=home,common 查看生效内容",
-		})
+		if q.Get("stats") == "1" {
+			available, _ := s.dict.Summary()
+			resp["available"] = available
+		}
+		writeJSON(w, http.StatusOK, resp)
 		return
 	}
 
@@ -217,6 +231,79 @@ func (s *Server) handleGetDict(w http.ResponseWriter, r *http.Request) {
 		"vocab":        view.Vocab,
 		"prompt_chars": asr.PromptRunes(prompt),
 	})
+}
+
+// GET /dict/export：导出整份词典（含常用词典），用于备份/迁移/给大模型看全貌。
+func (s *Server) handleExportDict(w http.ResponseWriter, r *http.Request) {
+	snap, err := s.dict.Export()
+	if err != nil {
+		s.log.Error("导出词典失败", "err", err)
+		writeError(w, http.StatusInternalServerError, "Dict: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, snap)
+}
+
+// GET /dict/stats：运行状态（索引规模 + 缓存命中/淘汰），用于治理观测。
+func (s *Server) handleDictStats(w http.ResponseWriter, r *http.Request) {
+	common := s.dict.Common()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"cache":  s.dict.Stats(),
+		"common": dict.GroupStat{Vocab: len(common.Vocab), Replace: len(common.Replace)},
+		"dir":    s.dict.Dir(),
+	})
+}
+
+// GET /dict/search：跨分组搜词/规则，回答"这条规则是不是已经有了、在哪个组"。
+func (s *Server) handleSearchDict(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	groups := parseGroups(q["groups"])
+	limit, _ := strconv.Atoi(q.Get("limit"))
+
+	hits, err := s.dict.Search(q.Get("q"), groups, limit)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "BadRequest: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"query": q.Get("q"),
+		"count": len(hits),
+		"hits":  hits,
+	})
+}
+
+// POST /dict/import：批量导入。mode=merge（默认）只覆盖给出的分组，replace 会删除快照外的分组。
+func (s *Server) handleImportDict(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Mode string `json:"mode"`
+		dict.Snapshot
+	}
+	if err := decodeJSON(w, r, &req, true); err != nil {
+		writeError(w, http.StatusBadRequest, "BadRequest: "+err.Error())
+		return
+	}
+	names, err := s.dict.Import(req.Snapshot, req.Mode)
+	if err != nil {
+		if errors.Is(err, dict.ErrInvalidGroup) || errors.Is(err, dict.ErrInvalidGroupName) {
+			writeError(w, http.StatusBadRequest, "BadRequest: "+err.Error())
+			return
+		}
+		s.log.Error("导入词典失败", "err", err)
+		writeError(w, http.StatusInternalServerError, "Dict: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "groups": names})
+}
+
+// POST /dict/rebuild：重建索引（重扫目录、校验文件、清理失效缓存）。
+func (s *Server) handleRebuildDict(w http.ResponseWriter, r *http.Request) {
+	rep, err := s.dict.Rebuild()
+	if err != nil {
+		s.log.Error("重建词典索引失败", "err", err)
+		writeError(w, http.StatusInternalServerError, "Dict: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, rep)
 }
 
 // POST /dict/apply：对已有文本只做 replace + 去尾部标点，不跑模型。
@@ -269,8 +356,7 @@ func (s *Server) handlePutDict(w http.ResponseWriter, r *http.Request) {
 
 	names, err := s.dict.Put(group, body)
 	if err != nil {
-		if errors.Is(err, dict.ErrInvalidGroupName) || errors.Is(err, dict.ErrInvalidGroup) {
-			writeError(w, http.StatusBadRequest, "BadRequest: "+err.Error())
+		if s.writeDictError(w, err) {
 			return
 		}
 		s.log.Error("写入词典失败", "group", group, "err", err)
@@ -281,13 +367,41 @@ func (s *Server) handlePutDict(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "group": group, "groups": names})
 }
 
+// PATCH /dict/{group}：增量修改（加/删词、加/删规则），不覆盖分组里的其他内容。
+// 这是给大模型治理用的主力接口：不必先读全量 JSON 再整组写回。
+func (s *Server) handlePatchDict(w http.ResponseWriter, r *http.Request) {
+	group := r.PathValue("group")
+
+	var body dict.Patch
+	if err := decodeJSON(w, r, &body, true); err != nil {
+		writeError(w, http.StatusBadRequest, "BadRequest: "+err.Error())
+		return
+	}
+
+	g, err := s.dict.Patch(group, body)
+	if err != nil {
+		if s.writeDictError(w, err) {
+			return
+		}
+		s.log.Error("增量修改词典失败", "group", group, "err", err)
+		writeError(w, http.StatusInternalServerError, "Dict: "+err.Error())
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"group":   group,
+		"vocab":   len(g.Vocab),
+		"replace": len(g.Replace),
+	})
+}
+
 func (s *Server) handleDeleteDict(w http.ResponseWriter, r *http.Request) {
 	group := r.PathValue("group")
 
 	names, err := s.dict.Delete(group)
 	if err != nil {
-		if errors.Is(err, dict.ErrInvalidGroupName) {
-			writeError(w, http.StatusBadRequest, "BadRequest: "+err.Error())
+		if s.writeDictError(w, err) {
 			return
 		}
 		s.log.Error("删除词典失败", "group", group, "err", err)
@@ -296,6 +410,15 @@ func (s *Server) handleDeleteDict(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "group": group, "groups": names})
+}
+
+// writeDictError 把词典包的校验错误映射成 400；返回 true 表示已写响应。
+func (s *Server) writeDictError(w http.ResponseWriter, err error) bool {
+	if errors.Is(err, dict.ErrInvalidGroupName) || errors.Is(err, dict.ErrInvalidGroup) {
+		writeError(w, http.StatusBadRequest, "BadRequest: "+err.Error())
+		return true
+	}
+	return false
 }
 
 // ---------------------------------------------------------------- 辅助函数

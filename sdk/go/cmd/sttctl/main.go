@@ -18,7 +18,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"sort"
 	"strings"
 	"time"
 
@@ -233,12 +232,26 @@ func cmdDict(args []string) (int, error) {
 			return dictGet(args[1:])
 		case "put":
 			return dictPut(args[1:])
-		case "del", "delete", "rm":
+		case "add":
+			return dictPatch(args[1:], true)
+		case "rm", "remove":
+			return dictPatch(args[1:], false)
+		case "search", "find":
+			return dictSearch(args[1:])
+		case "rebuild":
+			return dictRebuild(args[1:])
+		case "export":
+			return dictExport(args[1:])
+		case "import":
+			return dictImport(args[1:])
+		case "stats":
+			return dictStats(args[1:])
+		case "del", "delete":
 			return dictDel(args[1:])
 		case "apply":
 			return dictApply(args[1:])
 		case "help", "-h", "--help":
-			fmt.Println("用法: sttctl dict [get <groups> | put <group> | del <group> | apply --text ...]")
+			fmt.Println("用法: sttctl dict [get|put|add|rm|del|search|rebuild|export|import|stats|apply]")
 			return 0, nil
 		}
 	}
@@ -249,6 +262,8 @@ func dictSummary(args []string) (int, error) {
 	fs := flag.NewFlagSet("dict", flag.ContinueOnError)
 	var c commonFlags
 	c.register(fs)
+	var stats bool
+	fs.BoolVar(&stats, "stats", false, "附带每个分组的规则数（O(分组数)）")
 	groups, err := parseArgs(fs, args)
 	if err != nil {
 		return 2, err
@@ -264,22 +279,228 @@ func dictSummary(args []string) (int, error) {
 	if c.jsonOut {
 		return 0, printJSON(v)
 	}
-	if len(v.Available) == 0 {
+	if len(v.Names) == 0 {
 		fmt.Println("（没有任何分组）")
-		return 0, nil
 	}
-	names := make([]string, 0, len(v.Available))
-	for n := range v.Available {
-		names = append(names, n)
+	for _, n := range v.Names {
+		if stats && v.Available != nil {
+			if s, ok := v.Available[n]; ok {
+				fmt.Printf("%-20s vocab=%d replace=%d\n", n, s.Vocab, s.Replace)
+				continue
+			}
+		}
+		fmt.Println(n)
 	}
-	sort.Strings(names)
-	for _, n := range names {
-		s := v.Available[n]
-		fmt.Printf("%-16s vocab=%d replace=%d\n", n, s.Vocab, s.Replace)
+	if v.Common != nil {
+		fmt.Printf("\ncommon: vocab=%d replace=%d\n", v.Common.Vocab, v.Common.Replace)
+	}
+	if v.Cache != nil {
+		fmt.Printf("cache: loaded=%d/%d hits=%d misses=%d evictions=%d\n",
+			v.Cache.Loaded, v.Cache.Total, v.Cache.Hits, v.Cache.Misses, v.Cache.Evictions)
 	}
 	if v.Hint != "" {
-		fmt.Println()
 		fmt.Println(v.Hint)
+	}
+	return 0, nil
+}
+
+// dictPatch 对应 PATCH /dict/{group}：只动指定条目，不覆盖其他内容。
+func dictPatch(args []string, add bool) (int, error) {
+	verb := "add"
+	if !add {
+		verb = "rm"
+	}
+	fs := flag.NewFlagSet("dict "+verb, flag.ContinueOnError)
+	var c commonFlags
+	c.register(fs)
+	var vocab, replace stringList
+	fs.Var(&vocab, "vocab", "词（逗号分隔，可重复）")
+	fs.Var(&replace, "replace", "替换规则 from=to（可重复；rm 时写 from 即可删整条）")
+
+	positional, err := parseArgs(fs, args)
+	if err != nil {
+		return 2, err
+	}
+	if len(positional) != 1 {
+		return 2, fmt.Errorf("用法: sttctl dict %s <group> [--vocab a,b] [--replace from=to]", verb)
+	}
+	group := positional[0]
+
+	pairs := make([]stt.DictPair, 0, len(replace))
+	for _, kv := range replace {
+		from, to, _ := strings.Cut(kv, "=")
+		if strings.TrimSpace(from) == "" {
+			return 2, fmt.Errorf("--replace 需要 from=to 形式，收到 %q", kv)
+		}
+		pairs = append(pairs, stt.DictPair{From: strings.TrimSpace(from), To: strings.TrimSpace(to)})
+	}
+
+	patch := stt.DictPatch{}
+	if add {
+		patch.AddVocab = vocab
+		patch.AddReplace = pairs
+	} else {
+		patch.RemoveVocab = vocab
+		patch.RemoveReplace = pairs
+	}
+
+	if err := c.newClient().PatchDictGroup(context.Background(), group, patch); err != nil {
+		return 1, err
+	}
+	if c.jsonOut {
+		return 0, printJSON(map[string]any{"ok": true, "group": group, "op": verb,
+			"vocab": len(vocab), "replace": len(pairs)})
+	}
+	fmt.Printf("ok %s group=%s vocab=%d replace=%d\n", verb, group, len(vocab), len(pairs))
+	return 0, nil
+}
+
+func dictSearch(args []string) (int, error) {
+	fs := flag.NewFlagSet("dict search", flag.ContinueOnError)
+	var c commonFlags
+	c.register(fs)
+	var groups stringList
+	var limit int
+	fs.Var(&groups, "group", "限定分组（可重复）")
+	fs.IntVar(&limit, "limit", 50, "最多返回条数")
+
+	positional, err := parseArgs(fs, args)
+	if err != nil {
+		return 2, err
+	}
+	if len(positional) != 1 {
+		return 2, errors.New("用法: sttctl dict search <query> [--group g] [--limit n]")
+	}
+
+	hits, err := c.newClient().SearchDict(context.Background(), positional[0], groups, limit)
+	if err != nil {
+		return 1, err
+	}
+	if c.jsonOut {
+		return 0, printJSON(map[string]any{"query": positional[0], "count": len(hits), "hits": hits})
+	}
+	for _, h := range hits {
+		if h.Type == "vocab" {
+			fmt.Printf("%-20s vocab   %s\n", h.Group, h.Word)
+			continue
+		}
+		fmt.Printf("%-20s replace %s -> %s (freq=%d)\n", h.Group, h.From, h.To, h.Freq)
+	}
+	if len(hits) == 0 {
+		fmt.Println("（没有命中）")
+	}
+	return 0, nil
+}
+
+func dictRebuild(args []string) (int, error) {
+	fs := flag.NewFlagSet("dict rebuild", flag.ContinueOnError)
+	var c commonFlags
+	c.register(fs)
+	if _, err := parseArgs(fs, args); err != nil {
+		return 2, err
+	}
+	rep, err := c.newClient().RebuildDict(context.Background())
+	if err != nil {
+		return 1, err
+	}
+	if c.jsonOut {
+		return 0, printJSON(rep)
+	}
+	fmt.Printf("分组 %d 个，耗时 %dms\n", rep.Groups, rep.TookMS)
+	if len(rep.Invalid) > 0 {
+		fmt.Printf("损坏的分组: %v\n", rep.Invalid)
+	}
+	if len(rep.Pruned) > 0 {
+		fmt.Printf("清理的缓存项: %v\n", rep.Pruned)
+	}
+	return 0, nil
+}
+
+func dictExport(args []string) (int, error) {
+	fs := flag.NewFlagSet("dict export", flag.ContinueOnError)
+	var c commonFlags
+	c.register(fs)
+	var out string
+	fs.StringVar(&out, "out", "", "写文件（默认打印到 stdout）")
+	if _, err := parseArgs(fs, args); err != nil {
+		return 2, err
+	}
+
+	snap, err := c.newClient().ExportDict(context.Background())
+	if err != nil {
+		return 1, err
+	}
+	data, err := json.MarshalIndent(snap, "", "  ")
+	if err != nil {
+		return 1, err
+	}
+	data = append(data, '\n')
+	if out == "" {
+		fmt.Print(string(data))
+		return 0, nil
+	}
+	if err := os.WriteFile(out, data, 0o644); err != nil {
+		return 1, err
+	}
+	fmt.Printf("已导出到 %s\n", out)
+	return 0, nil
+}
+
+func dictImport(args []string) (int, error) {
+	fs := flag.NewFlagSet("dict import", flag.ContinueOnError)
+	var c commonFlags
+	c.register(fs)
+	var file, mode string
+	fs.StringVar(&file, "file", "", "快照 JSON 文件（- 表示 stdin）")
+	fs.StringVar(&mode, "mode", "merge", "merge（只覆盖给出的分组）或 replace（删除快照外的分组）")
+	if _, err := parseArgs(fs, args); err != nil {
+		return 2, err
+	}
+	if file == "" {
+		return 2, errors.New("用法: sttctl dict import --file snapshot.json [--mode merge|replace]")
+	}
+
+	var data []byte
+	var err error
+	if file == "-" {
+		data, err = io.ReadAll(os.Stdin)
+	} else {
+		data, err = os.ReadFile(file)
+	}
+	if err != nil {
+		return 1, err
+	}
+	var snap stt.DictSnapshot
+	if err := json.Unmarshal(data, &snap); err != nil {
+		return 1, fmt.Errorf("解析快照失败: %w", err)
+	}
+	if err := c.newClient().ImportDict(context.Background(), snap, mode); err != nil {
+		return 1, err
+	}
+	fmt.Printf("ok import mode=%s groups=%d\n", mode, len(snap.Groups))
+	return 0, nil
+}
+
+func dictStats(args []string) (int, error) {
+	fs := flag.NewFlagSet("dict stats", flag.ContinueOnError)
+	var c commonFlags
+	c.register(fs)
+	if _, err := parseArgs(fs, args); err != nil {
+		return 2, err
+	}
+	v, err := c.newClient().GetDict(context.Background(), nil)
+	if err != nil {
+		return 1, err
+	}
+	if c.jsonOut {
+		return 0, printJSON(v)
+	}
+	if v.Cache != nil {
+		fmt.Printf("groups=%d loaded=%d/%d hits=%d misses=%d evictions=%d\n",
+			len(v.Names), v.Cache.Loaded, v.Cache.Total, v.Cache.Hits, v.Cache.Misses, v.Cache.Evictions)
+	}
+	if v.Common != nil {
+		fmt.Printf("common: vocab=%d replace=%d\n", v.Common.Vocab, v.Common.Replace)
 	}
 	return 0, nil
 }

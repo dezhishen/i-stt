@@ -8,6 +8,18 @@
 本地语音转写服务：接收任意音频（含微信 silk），走 Intel iGPU（Vulkan）推理，返回文本。
 服务层全部用 Go，推理由 whisper.cpp（cgo + Vulkan）承担；完整设计与契约见 `DESIGN.md`。
 
+## 它跟别的 STT 服务差在哪
+
+不是"再包一层 whisper"。差异在**给大模型用的那两层**：
+
+1. **Skill**：`skill/SKILL.md` 把整套用法写成 AI 助手可直接执行的流程——先转写、
+   按 `raw` 判断场景、再把错字沉淀成规则；不用人肉记接口。
+2. **词典治理**：常用词典 + 应用级分组 + 词频，且治理本身是 API
+   （搜 / 增量改 / 试算 / 导出 / 重建），模型可以自己把"这次听错的词"变成"下次不错"。
+
+对应地，词典存储也是为"多成员、越用越大"设计的：一成员一组一文件、按需加载 + LRU、
+写入只重写单个分组、随时可重建索引（`DESIGN.md` §5）。
+
 ```
 cmd/stt/main.go              启动、单实例锁、优雅关闭
 internal/config              环境变量解析（R4）
@@ -77,7 +89,7 @@ sudo ./scripts/build-silk.sh --prefix /usr/local/bin
 
 # 3) 启动
 export STT_MODELS_DIR=$PWD/models
-export STT_DICT=$PWD/dict/stt-dict.json
+export STT_DICT_DIR=$PWD/dict
 ./bin/stt
 ```
 
@@ -126,6 +138,17 @@ sttctl dict get home
 sttctl dict
 ```
 
+治理（给大模型 / 运维用）：
+
+```bash
+sttctl dict search 主握                    # 这条规则是不是已经在某个组里了
+sttctl dict add home --replace 小男瓜=小南瓜  # 增量加一条，不动其他内容
+sttctl dict rm home --replace 小男瓜         # 按 from 删掉整条
+sttctl dict rebuild                        # 重建索引（重扫目录、校验、清缓存）
+sttctl dict stats                          # 分组数 / 缓存命中 / 淘汰
+sttctl dict export --out dict.json         # 备份；配合 dict import 回滚
+```
+
 两段式（先转写、再决定场景）—— 替换不重跑模型：
 
 ```bash
@@ -166,7 +189,10 @@ git tag v1.0.0 && git push origin v1.0.0   # 触发 Release 工作流
 | `STT_THREADS` | `min(4, NumCPU)` | whisper 线程数 |
 | `STT_PORT` | `8788` | 监听端口 |
 | `STT_BIND` | `127.0.0.1` | 监听地址（容器内 `0.0.0.0`） |
-| `STT_DICT` | `$STT_MODELS_DIR/stt-dict.json` | 词典文件 |
+| `STT_DICT_DIR` | `/dict` | 词典目录（`common.json` + `groups/*.json`） |
+| `STT_DICT` | `$STT_MODELS_DIR/stt-dict.json` | v1 单文件词典，存在时启动自动迁移 |
+| `STT_DICT_CACHE` | `64` | 按需加载的 LRU 容量（分组数） |
+| `STT_DEFAULT_GROUPS` | — | 请求未带 `groups` 时使用的分组（逗号分隔） |
 | `STT_DEFAULT_GROUPS` | 空 | 请求不带 `groups` 时的默认分组（逗号分隔）；空 = 不启用词典 |
 | `STT_PROMPT` | 内置中文提示词 | 基础领域提示词 |
 | `STT_LOCK` | `/tmp/stt-gpu-server.lock` | 单实例锁 |

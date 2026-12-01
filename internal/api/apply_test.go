@@ -23,7 +23,7 @@ func newServerWithDefaults(t *testing.T, defaults ...string) (*Server, *fakeASR)
 	fk := &fakeASR{out: "关闭主握的空调。"}
 	dec := &fakeDecoder{audio: &audio.Audio{Samples: make([]float32, 27200), SampleRate: audio.TargetRate}}
 	s := New(Options{
-		Dict:          dict.New(path, nil),
+		Dict:          dict.New(dict.Options{Dir: dir, LegacyPath: path}),
 		ASR:           fk,
 		Decoder:       dec,
 		BasePrompt:    "基础提示词。",
