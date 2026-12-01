@@ -132,6 +132,7 @@ func run() (err error) {
 		RetryTemperature: cfg.RetryTemperature,
 		NoSpeechThold:    cfg.NoSpeechThold,
 		MinSpeechSeconds: cfg.MinSpeechSeconds,
+		MinVoicedSeconds: cfg.MinVoicedSeconds,
 	})
 	if err != nil {
 		return err

@@ -72,3 +72,30 @@ func TestCollapseRepeats(t *testing.T) {
 		})
 	}
 }
+
+func TestCollapseNearRepeats(t *testing.T) {
+	cases := []struct {
+		name    string
+		in      string
+		want    string
+		changed bool
+	}{
+		// 用户实测：不同副本被转录成长度不一、标点不同的块
+		{"长度不一致", "你好啊!你好!你好!你好", "你好啊!", true},
+		{"标点不一致", "你好啊！你好。你好，你好", "你好啊！", true},
+		// U+FE51（﹑）这种兼容标点也要能吃掉
+		{"兼容标点", "你好﹑你好﹑你好﹑你好", "你好﹑", true},
+		{"正常句子不动", "关闭主卧的空调，然后打开窗户。", "关闭主卧的空调，然后打开窗户。", false},
+		{"只有两块不动", "你好!你好!", "你好!你好!", false},
+		{"不同内容不动", "打开空调。关掉加湿器。拉开窗帘。", "打开空调。关掉加湿器。拉开窗帘。", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, changed := CollapseNearRepeats(c.in)
+			if got != c.want || changed != c.changed {
+				t.Fatalf("CollapseNearRepeats(%q) = (%q, %v)，期望 (%q, %v)",
+					c.in, got, changed, c.want, c.changed)
+			}
+		})
+	}
+}

@@ -129,6 +129,8 @@ type Backend struct {
 	noSpeechThold float64
 	// minSpeechDur 是重复拼接的目标时长（秒），<=0 关闭。
 	minSpeechDur float64
+	// minVoicedSec 是"有效语音"下限：低于它直接返回空，不让模型编。
+	minVoicedSec float64
 	log          *slog.Logger
 
 	mu     sync.Mutex
@@ -197,6 +199,7 @@ func newBackendImpl(cfg Config) (asr.Backend, error) {
 		retryTemp:      cfg.RetryTemperature,
 		noSpeechThold:  cfg.NoSpeechThold,
 		minSpeechDur:   cfg.MinSpeechSeconds,
+		minVoicedSec:   cfg.MinVoicedSeconds,
 		log:            cfg.Log,
 		info: asr.Info{
 			Device:  cfg.DeviceLabel,
@@ -248,6 +251,16 @@ func (b *Backend) Transcribe(ctx context.Context, samples []float32, opts asr.Op
 	if len(trimmed) == 0 {
 		return "", nil
 	}
+	// 有效语音太短时不让模型硬猜：它会编出"词:词:词…"这类幻觉，比空结果更危险，
+	// 因为上层会把幻觉当真实内容送进对话。空结果至少能被判成"没听到"。
+	voiced := stats.Duration * float64(stats.Ratio)
+	if b.minVoicedSec > 0 && voiced < b.minVoicedSec {
+		b.logWarn("有效语音过短，直接返回空",
+			"dur", fmt.Sprintf("%.2f", stats.Duration),
+			"voiced", fmt.Sprintf("%.2f", voiced),
+			"threshold", b.minVoicedSec)
+		return "", nil
+	}
 	// 有效语音太短时重复拼接：whisper 会把"整窗都是短语音"判成 no_speech 整段丢弃。
 	// 放宽阈值等于允许它对真静音编文本（没有底线），重复同一段则是保内容的做法：
 	// 输出会是 N 份同样的文本，下面由 CollapseRepeats 压回一份。
@@ -297,10 +310,18 @@ func (b *Backend) Transcribe(ctx context.Context, samples []float32, opts asr.Op
 		}
 	}
 
-	// 最后一层保险：还是循环就把它压成一次，别把 20 遍原样吐给调用方。
-	if LooksLooped(text, dur) {
+	// 折叠：重复拼接必然产生 N 份文本，所以 copies>1 时无条件试；
+	// 否则只在 LooksLooped 判定循环时试。
+	//
+	// 两套规则各管一类：
+	//   CollapseRepeats     —— 整段由同一个块精确平铺（无标点）
+	//   CollapseNearRepeats —— 块长度不一致 / 标点不同（"你好啊!你好!你好!"）
+	if copies > 1 || LooksLooped(text, dur) {
 		if collapsed, changed := CollapseRepeats(text); changed {
-			b.logDebug("输出仍循环，已折叠为单次", "from", len([]rune(text)), "to", len([]rune(collapsed)))
+			b.logDebug("输出循环，已精确折叠", "from", len([]rune(text)), "to", len([]rune(collapsed)))
+			text = collapsed
+		} else if collapsed, changed := CollapseNearRepeats(text); changed {
+			b.logDebug("输出循环，已近似折叠", "from", len([]rune(text)), "to", len([]rune(collapsed)))
 			text = collapsed
 		}
 	}

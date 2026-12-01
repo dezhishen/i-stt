@@ -308,3 +308,22 @@ func TestNoSpeechThold(t *testing.T) {
 		t.Fatal("超出 0~1 应该报错")
 	}
 }
+
+func TestMinVoicedSeconds(t *testing.T) {
+	t.Setenv("STT_MIN_VOICED_SECONDS", "")
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.MinVoicedSeconds != 0.3 {
+		t.Fatalf("默认应为 0.3，得到 %v", c.MinVoicedSeconds)
+	}
+	t.Setenv("STT_MIN_VOICED_SECONDS", "0")
+	if c, err = Load(); err != nil || c.MinVoicedSeconds != 0 {
+		t.Fatalf("0 = 关闭，应允许: %v %v", c, err)
+	}
+	t.Setenv("STT_MIN_VOICED_SECONDS", "-1")
+	if _, err := Load(); err == nil {
+		t.Fatal("负数应该报错")
+	}
+}

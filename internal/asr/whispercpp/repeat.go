@@ -1,6 +1,9 @@
 package whispercpp
 
-import "strings"
+import (
+	"strings"
+	"unicode"
+)
 
 // 重复循环（repetition loop）检测与折叠。
 //
@@ -129,3 +132,85 @@ const (
 	whisperMinInputSec = 1.0
 	whisperPadTarget   = 1.1
 )
+
+// ---------------------------------------------------------------- 近似重复
+
+// SplitUnits 把文本切成"内容块 + 尾随标点"的序列。
+// 例如 "你好啊!你好!你好!你好" → ["你好啊!", "你好!", "你好!", "你好"]。
+func SplitUnits(text string) []string {
+	var units []string
+	var cur []rune
+	for _, r := range []rune(strings.TrimSpace(text)) {
+		cur = append(cur, r)
+		if !unicode.IsLetter(r) && !unicode.IsNumber(r) {
+			units = append(units, string(cur))
+			cur = cur[:0]
+		}
+	}
+	if len(cur) > 0 {
+		units = append(units, string(cur))
+	}
+	return units
+}
+
+// coreOf 去掉标点/空白，只留字母与数字（标点种类繁多：! ！ 。 ，﹑ 都出现过）。
+func coreOf(s string) []rune {
+	var out []rune
+	for _, r := range s {
+		if unicode.IsLetter(r) || unicode.IsNumber(r) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// similarUnit 判断两块是否"同一个内容"：核心相同，或者一方是另一方的前缀
+// （whisper 对同一段音频的不同副本可能吐出"你好啊" / "你好"）。
+func similarUnit(a, b string) bool {
+	ca, cb := coreOf(a), coreOf(b)
+	if len(ca) == 0 || len(cb) == 0 {
+		return false
+	}
+	if runesEqual(ca, cb) {
+		return true
+	}
+	short, long := ca, cb
+	if len(short) > len(long) {
+		short, long = long, short
+	}
+	if len(short) < 2 || len(short)*2 < len(long) {
+		return false
+	}
+	return isPrefixOf(short, long)
+}
+
+// CollapseNearRepeats 折叠"块长度不一致 / 标点不同"的重复序列：
+//
+//	"你好啊!你好!你好!你好" → "你好啊!"
+//
+// 只在连续 3 块以上近似时动手；保留第一块的原文与标点。
+func CollapseNearRepeats(text string) (string, bool) {
+	units := SplitUnits(text)
+	if len(units) < 3 {
+		return text, false
+	}
+	var out []string
+	changed := false
+	for i := 0; i < len(units); {
+		j := i + 1
+		for j < len(units) && similarUnit(units[i], units[j]) {
+			j++
+		}
+		if j-i >= minRepeats {
+			out = append(out, units[i])
+			changed = true
+		} else {
+			out = append(out, units[i:j]...)
+		}
+		i = j
+	}
+	if !changed {
+		return text, false
+	}
+	return strings.Join(out, ""), true
+}

@@ -211,6 +211,7 @@ git tag v1.0.0 && git push origin v1.0.0   # 触发 Release 工作流
 | `STT_RETRY_TEMPERATURE` | `0.3` | 重复循环时的重解温度；`0` = 不重解 |
 | `STT_NO_SPEECH_THOLD` | `0.6` | whisper 判"没人说话"的阈值（别为了短语音放宽） |
 | `STT_MIN_SPEECH_SECONDS` | `1.2` | 有效语音短于它时重复拼接到该时长；`0` = 关闭 |
+| `STT_MIN_VOICED_SECONDS` | `0.3` | 有效语音低于它直接返回空，避免模型编内容 |
 | `STT_PORT` | `8788` | 监听端口 |
 | `STT_BIND` | `127.0.0.1` | 监听地址（容器内 `0.0.0.0`） |
 | `STT_DICT_CACHE` | `64` | 按需加载的 LRU 容量（分组数） |

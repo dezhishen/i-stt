@@ -29,6 +29,8 @@ type Config struct {
 	NoSpeechThold float64
 	// MinSpeechSeconds 是重复拼接的目标时长（秒）；<=0 关闭重复。
 	MinSpeechSeconds float64
+	// MinVoicedSeconds 是有效语音下限（秒）；低于它直接返回空，不让模型编。
+	MinVoicedSeconds float64
 	// Debug 为 true 时把 whisper 日志接进 slog，并在每次转写后打印
 	// whisper 自己的耗时拆解（t_encode / t_decode）。
 	Debug bool

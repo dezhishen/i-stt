@@ -56,6 +56,9 @@ type Config struct {
 	// MinSpeechSeconds 是短音频重复拼接的目标时长（STT_MIN_SPEECH_SECONDS），默认 1.2；
 	// <=0 关闭重复拼接。
 	MinSpeechSeconds float64
+	// MinVoicedSeconds 是有效语音下限（STT_MIN_VOICED_SECONDS），默认 0.3；
+	// 低于它直接返回空，避免模型编内容。
+	MinVoicedSeconds float64
 
 	// HTTP
 	Bind string // STT_BIND
@@ -180,6 +183,12 @@ func Load() (*Config, error) {
 	}
 	if c.MinSpeechSeconds < 0 {
 		return nil, fmt.Errorf("config: STT_MIN_SPEECH_SECONDS 不能为负: %v", c.MinSpeechSeconds)
+	}
+	if c.MinVoicedSeconds, err = envFloat("STT_MIN_VOICED_SECONDS", 0.3); err != nil {
+		return nil, err
+	}
+	if c.MinVoicedSeconds < 0 {
+		return nil, fmt.Errorf("config: STT_MIN_VOICED_SECONDS 不能为负: %v", c.MinVoicedSeconds)
 	}
 	if c.SilkRate, err = envInt("STT_SILK_RATE", 24000); err != nil {
 		return nil, err
