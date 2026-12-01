@@ -13,7 +13,7 @@
 
 不是"再包一层 whisper"。差异在**给大模型用的那两层**：
 
-1. **Skill**：`skill/SKILL.md` 把整套用法写成 AI 助手可直接执行的流程——先转写、
+1. **Skill**：`sttctl/SKILL.md` 把整套 CLI 用法写成 AI 助手可直接执行的流程——先转写、
    按 `raw` 判断场景、再把错字沉淀成规则；不用人肉记接口。
 2. **词典治理**：常用词典 + 应用级分组 + 词频，且治理本身是 API
    （搜 / 增量改 / 试算 / 导出 / 重建），模型可以自己把"这次听错的词"变成"下次不错"。
@@ -32,7 +32,7 @@ internal/api                 HTTP 契约（§4）
 internal/instance            单实例文件锁（STT_LOCK）
 sdk/go/stt                   Go SDK，零第三方依赖（§9.1）
 sdk/go/cmd/sttctl            CLI（基于 SDK 构建；版本检查 + 自升级）
-skill/SKILL.md               Hermes skill（§11，全部通过 sttctl 操作）
+sttctl/SKILL.md              CLI skill（§11，纯 sttctl 用法）
 scripts/                     whisper.cpp / silk 解码器编译、上游崩溃补丁、模型下载
 .github/workflows            CI（lint/test/whisper.cpp cgo/silk）、Docker(GHCR)、Release(sttctl)
 ```
@@ -137,6 +137,13 @@ make cli && sudo make install-cli     # 或 go install .../sdk/go/cmd/sttctl@lat
 sttctl health
 # ok=true device=GPU version=v0.0.4 commit=1216ec1
 # model=/data/models/ggml-small.bin
+
+# 不想每次敲 --server：写一份配置，-c 指定或用 $STT_CONFIG / ~/.config/i-stt/sttctl.json
+cat > sttctl.json <<'JSON'
+{"server": "http://192.168.1.10:8788", "timeout": "90s", "groups": ["home"], "lang": "zh"}
+JSON
+sttctl -c ./sttctl.json config   # 确认生效值（路径/server/timeout/json/groups/lang）
+sttctl -c ./sttctl.json health
 
 sttctl transcribe /data/test.wav --group home
 # 关闭主卧的空调

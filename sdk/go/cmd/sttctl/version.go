@@ -245,6 +245,10 @@ func cmdVersion(args []string) (int, error) {
 		return 2, err
 	}
 
+	if err := c.resolve(); err != nil {
+		return 2, err
+	}
+
 	cur := moduleVersion()
 	payload := map[string]any{
 		"cli_version": cur,

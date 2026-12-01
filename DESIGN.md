@@ -612,7 +612,24 @@ CLI 从 SDK 构建（`sdk/go/cmd/sttctl`），不引入第二套协议；skill �
 | `sttctl version [--offline] [--check]` | CLI 版本 + **服务端版本** |
 | `sttctl upgrade [--check] [--to vX.Y.Z] [--force]` | CLI 自升级 |
 
-通用选项：`--server`（默认 `$STT_SERVER`）、`--timeout`、`--json`。
+通用选项：`-c/--config`、`--server`、`--timeout`、`--json`。
+
+**配置文件**：`-c <file>` 指定，或 `$STT_CONFIG`，或默认 `~/.config/i-stt/sttctl.json`。
+JSON、字段全可选：
+
+```json
+{"server": "http://192.168.1.10:8788", "timeout": "90s", "json": false,
+ "groups": ["home"], "lang": "zh"}
+```
+
+- 优先级：**命令行 > 环境变量（`STT_SERVER` / `STT_TIMEOUT`）> 配置文件 > 内置默认**
+- `timeout` 接受 `"90s"` 或 `90`（秒）
+- `groups` / `lang` 是 `transcribe`、`dict apply` 的默认值，命令行给了就盖掉
+- 显式 `-c` 指向不存在/格式错误的文件 → 报错退出（2）；**默认路径不存在不算错误**
+- `sttctl config [--path]` 打印生效值，排障第一步先确认连的是谁
+
+实现要点：`register` 里所有默认值都留零值，解析完再按上述顺序补齐——
+如果在 `register` 里直接写默认值，就分不清"用户没给"和"用户给了默认值"。
 
 退出码：`0` 成功、`1` 执行失败（含服务不可达）、`2` 用法错误、`10` `--check` 发现新版本。
 
@@ -751,8 +768,9 @@ the input audio with silence`（upstream issue #39）。所以再短的音频也
 
 **空结果也算失败**：如果音频里明显有人声（`speech_ratio ≥ 0.2`）却没有输出，
 说明 whisper 判了 `no_speech`——不足 1 秒的有效语音基本都这样（实测 0.88s 语音
-返回空、把同一段拉长到 1.4s 就出字了）。这时按 `STT_RETRY_TEMPERATURE` 再解一次，
-仍为空就打一条 WARN 把 `speech_ratio` 和提示写进日志，而不是给调用方一个空字符串。
+返回空、把同一段拉长到 1.4s 就出字了）。`STT_MIN_SPEECH_SECONDS` 负责把这种短语音
+重复拼接到 1.2s 再解码；拼接后仍为空就打一条 WARN 把 `speech_ratio` 和提示写进日志，
+而不是给调用方一个空字符串。
 
 实测样本（`weixin_voice.silk`，3067 字节，85 帧 × 20ms = 1.70s）：解码与重采样都没问题——
 PCM 40800 采样 @24k → 16k 后 27200 采样（1.70s）、峰值 0.998、RMS −14.6 dBFS、
@@ -762,23 +780,23 @@ PCM 40800 采样 @24k → 16k 后 27200 采样（1.70s）、峰值 0.998、RMS �
 
 ---
 
-## 11. Hermes Skill 设计
+## 11. CLI Skill 设计
 
-Skill 名称：`local-voice-transcription`
+Skill 文件：`sttctl/SKILL.md`，名称 `sttctl`。
+
+**只管 CLI**：服务端部署与调参（模型目录、设备、日志、短语音阈值）属于 §6/§7，
+不写进 skill——skill 是给"调用方"看的，写混了会让模型在排错时去改服务端开关。
 
 内容要点：
 
 1. **何时用**：语音消息转不出、转写不准、转写太慢
 2. **一律用 `sttctl`**：文档里不出现 curl/手写 JSON；CLI 已封装契约、错误分类与退出码
-3. **先决条件**：安装方式（release 二进制 / `go install`）、`--server` 与 `STT_SERVER`
-4. **版本与升级**：`sttctl version`（CLI + 服务端）、`version --check`、`upgrade`
-5. **排错顺序**：
-   - `sttctl health` 失败 → 容器没起 / 端口 / `STT_BIND`
-   - `device=CPU` 但期望 GPU → `/dev/dri` 未透传或 `STT_DEVICE` 配错
-   - 两边版本不一致 → 先 `sttctl upgrade`
-   - 转写慢 → `--json` 看 `device`；silk 请求还依赖服务端 `silk_v3_decoder`
-   - 错字 → `sttctl dict put`，不要换模型
-6. **不要做的事**：不要客户端降级、不要全局合并词典、不要两套镜像、不要绕过 CLI
+3. **安装与连接**：release 二进制 / `go install`；连接优先级 `--server` > `STT_SERVER` > 配置文件 > 默认
+4. **配置文件**：`-c` / `$STT_CONFIG` / `~/.config/i-stt/sttctl.json`，字段与优先级见 §9.2
+5. **版本与升级**：`sttctl version`（CLI + 服务端）、`version --check`、`upgrade`
+6. **排错顺序**：先 `sttctl config` 看连了谁，再 `health`；`device=CPU` 是服务端问题；
+   两边版本不一致 → 先 `upgrade`；错字 → `dict put`，不要换模型
+7. **不要做的事**：不要客户端降级、不要全局合并词典、不要写死服务地址、不要绕过 CLI
 
 ---
 
@@ -827,7 +845,7 @@ i-stt/
   scripts/patch-vulkan-no-driver.py  上游 ggml-vulkan 崩溃补丁（§10.3）
   scripts/build-silk.sh              编译 silk v3 解码器
   scripts/fetch-model.sh             幂等下载模型（与服务内自动下载同约定）
-  skill/SKILL.md                     Hermes skill（§11）
+  sttctl/SKILL.md                    CLI skill（§11，纯 sttctl 用法）
   .github/workflows/                 ci / docker(GHCR) / release(sttctl)
 ```
 

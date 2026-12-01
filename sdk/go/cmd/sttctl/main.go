@@ -40,28 +40,78 @@ func main() {
 }
 
 func run(args []string) (int, error) {
-	if len(args) == 0 {
+	args = normalizeConfigFlag(args)
+	// 全局选项允许写在命令前面（usage 里就是这么写的）：
+	// sttctl -c x.json health 与 sttctl health -c x.json 等价。
+	head, rest := splitGlobalFlags(args)
+	if len(rest) == 0 {
 		usage(os.Stderr)
 		return 2, nil
 	}
-	switch args[0] {
+	// 子命令自己的参数在前、挪过来的全局选项在后，flag 包不在乎顺序。
+	sub := append(append([]string{}, rest[1:]...), head...)
+	switch rest[0] {
 	case "health":
-		return cmdHealth(args[1:])
+		return cmdHealth(sub)
 	case "transcribe", "tr":
-		return cmdTranscribe(args[1:])
+		return cmdTranscribe(sub)
 	case "dict":
-		return cmdDict(args[1:])
+		return cmdDict(sub)
 	case "version", "ver":
-		return cmdVersion(args[1:])
+		return cmdVersion(sub)
 	case "upgrade":
-		return cmdUpgrade(args[1:])
+		return cmdUpgrade(sub)
+	case "config":
+		return cmdConfig(sub)
 	case "help", "-h", "--help":
 		usage(os.Stdout)
 		return 0, nil
 	default:
 		usage(os.Stderr)
-		return 2, fmt.Errorf("未知命令 %q", args[0])
+		return 2, fmt.Errorf("未知命令 %q", rest[0])
 	}
+}
+
+// splitGlobalFlags 摘出写在命令前的全局选项。
+// 只认已知的全局选项，遇到第一个非选项就停，不猜子命令的参数。
+func splitGlobalFlags(args []string) (head, rest []string) {
+	withValue := map[string]bool{
+		"-c": true, "--config": true,
+		"-server": true, "--server": true,
+		"-timeout": true, "--timeout": true,
+	}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			return head, args[i+1:]
+		}
+		if withValue[a] {
+			if i+1 >= len(args) {
+				return append(head, a), nil
+			}
+			head = append(head, a, args[i+1])
+			i++
+			continue
+		}
+		if isGlobalBoolOrKV(a) {
+			head = append(head, a)
+			continue
+		}
+		return head, args[i:]
+	}
+	return head, nil
+}
+
+func isGlobalBoolOrKV(a string) bool {
+	if a == "-json" || a == "--json" {
+		return true
+	}
+	for _, p := range []string{"-c=", "--config=", "-server=", "--server=", "-timeout=", "--timeout="} {
+		if strings.HasPrefix(a, p) {
+			return true
+		}
+	}
+	return false
 }
 
 func usage(w *os.File) {
@@ -94,11 +144,14 @@ func usage(w *os.File) {
         --check                  只检查不安装
         --to v1.2.3              安装指定版本
         --force                  无法比较当前版本时强制安装
+  config                       打印生效配置（文件路径 + 各字段），排查"到底连了谁"
+        --path                   只打印配置文件路径
   help                         显示本帮助
 
 通用选项（所有命令可用）：
-  --server URL                 服务地址，默认 $STT_SERVER 或 http://127.0.0.1:8788
-  --timeout 60s                单次请求超时
+  -c, --config FILE            配置文件（JSON），默认 $STT_CONFIG 或 ~/.config/i-stt/sttctl.json
+  --server URL                 服务地址：命令行 > $STT_SERVER > 配置文件 > 默认
+  --timeout 60s                单次请求超时（同样可用 $STT_TIMEOUT / 配置文件）
   --json                       以 JSON 输出，便于脚本解析
 
 退出码：
@@ -115,25 +168,148 @@ func usage(w *os.File) {
   sttctl dict put work --vocab 周报,需求评审
   sttctl version --check
   sttctl upgrade
+  sttctl -c ./sttctl.json health
 `)
 }
 
 // ---------------------------------------------------------------- 通用选项
 
+// defaultServer 是最终兜底：命令行、环境变量、配置文件都没有时才用它。
+const defaultServer = "http://127.0.0.1:8788"
+
 type commonFlags struct {
 	server  string
 	timeout time.Duration
 	jsonOut bool
+
+	configPath string // -c 显式指定
+	cfg        fileConfig
+	cfgPath    string
+	cfgFound   bool
+	resolved   bool
 }
 
 func (c *commonFlags) register(fs *flag.FlagSet) {
-	fs.StringVar(&c.server, "server", envOr("STT_SERVER", "http://127.0.0.1:8788"), "服务地址")
-	fs.DurationVar(&c.timeout, "timeout", 60*time.Second, "单次请求超时")
+	// 默认值一律留零值，parse 之后交给 resolve 按
+	// 命令行 > 环境变量 > 配置文件 > 内置默认 的顺序补齐。
+	// 直接在 register 里写默认值就没法区分"用户没给"和"用户给了默认值"。
+	fs.StringVar(&c.configPath, "c", "", "配置文件（JSON），默认 $STT_CONFIG 或 ~/.config/i-stt/sttctl.json")
+	fs.StringVar(&c.server, "server", "", "服务地址")
+	fs.DurationVar(&c.timeout, "timeout", 0, "单次请求超时，如 90s")
 	fs.BoolVar(&c.jsonOut, "json", false, "以 JSON 输出")
 }
 
+// resolve 必须在 parseArgs 之后调用一次：读配置文件，补齐命令行没给的字段。
+func (c *commonFlags) resolve() error {
+	if c.resolved {
+		return nil
+	}
+	c.resolved = true
+
+	cfg, path, found, err := loadConfigFile(c.configPath)
+	if err != nil {
+		return err
+	}
+	c.cfg, c.cfgPath, c.cfgFound = cfg, path, found
+
+	if c.server == "" {
+		if v := os.Getenv("STT_SERVER"); v != "" {
+			c.server = v
+		} else if cfg.Server != "" {
+			c.server = cfg.Server
+		} else {
+			c.server = defaultServer
+		}
+	}
+	if c.timeout == 0 {
+		if v := os.Getenv("STT_TIMEOUT"); v != "" {
+			d, perr := time.ParseDuration(v)
+			if perr != nil {
+				return fmt.Errorf("STT_TIMEOUT=%q 不是合法时长: %w", v, perr)
+			}
+			c.timeout = d
+		} else if cfg.Timeout > 0 {
+			c.timeout = time.Duration(cfg.Timeout)
+		} else {
+			c.timeout = 60 * time.Second
+		}
+	}
+	if !c.jsonOut && cfg.JSON != nil {
+		c.jsonOut = *cfg.JSON
+	}
+	return nil
+}
+
+// defaultGroups / defaultLang 给没显式传 --group / --lang 的命令兜底。
+func (c *commonFlags) defaultGroups() []string { return c.cfg.Groups }
+
+func (c *commonFlags) defaultLang() string { return c.cfg.Lang }
+
 func (c *commonFlags) newClient() *stt.Client {
 	return stt.New(c.server, stt.WithTimeout(c.timeout))
+}
+
+// fileConfig 是 -c 指向的 JSON 配置，字段全部可选，缺省即不覆盖。
+type fileConfig struct {
+	Server  string       `json:"server"`
+	Timeout durationJSON `json:"timeout"`
+	JSON    *bool        `json:"json"`
+	Groups  []string     `json:"groups"`
+	Lang    string       `json:"lang"`
+}
+
+// durationJSON 同时接受 "90s" 与 90（秒）：写错单位不该变成难以理解的解析错误。
+type durationJSON time.Duration
+
+func (d *durationJSON) UnmarshalJSON(b []byte) error {
+	s := strings.Trim(strings.TrimSpace(string(b)), `"`)
+	if v, err := time.ParseDuration(s); err == nil {
+		*d = durationJSON(v)
+		return nil
+	}
+	var secs float64
+	if err := json.Unmarshal(b, &secs); err != nil {
+		return fmt.Errorf("timeout 需要时长字符串（如 \"90s\"）或秒数，收到 %s", b)
+	}
+	*d = durationJSON(time.Duration(secs * float64(time.Second)))
+	return nil
+}
+
+// loadConfigFile 解析配置文件。explicit 为空时按 $STT_CONFIG → 默认路径找；
+// 默认路径不存在属于正常情况（多数人只用环境变量），不算错误。
+func loadConfigFile(explicit string) (cfg fileConfig, path string, found bool, err error) {
+	path, required := explicit, true
+	if path == "" {
+		path = os.Getenv("STT_CONFIG")
+	}
+	if path == "" {
+		path, required = defaultConfigPath(), false
+	}
+	if path == "" {
+		return cfg, "", false, nil
+	}
+	data, rerr := os.ReadFile(path)
+	if rerr != nil {
+		if !required && errors.Is(rerr, os.ErrNotExist) {
+			return cfg, path, false, nil
+		}
+		return cfg, path, false, fmt.Errorf("读取配置 %s 失败: %w", path, rerr)
+	}
+	if uerr := json.Unmarshal(data, &cfg); uerr != nil {
+		return cfg, path, false, fmt.Errorf("配置 %s 解析失败: %w", path, uerr)
+	}
+	return cfg, path, true, nil
+}
+
+func defaultConfigPath() string {
+	if d := os.Getenv("XDG_CONFIG_HOME"); d != "" {
+		return filepath.Join(d, "i-stt", "sttctl.json")
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	return filepath.Join(home, ".config", "i-stt", "sttctl.json")
 }
 
 // parseArgs 允许选项出现在位置参数前后（flag 包默认遇到首个位置参数就停）。
@@ -172,6 +348,10 @@ func cmdHealth(args []string) (int, error) {
 	var c commonFlags
 	c.register(fs)
 	if _, err := parseArgs(fs, args); err != nil {
+		return 2, err
+	}
+
+	if err := c.resolve(); err != nil {
 		return 2, err
 	}
 
@@ -217,6 +397,17 @@ func cmdTranscribe(args []string) (int, error) {
 	positional, err := parseArgs(fs, args)
 	if err != nil {
 		return 2, err
+	}
+
+	if err := c.resolve(); err != nil {
+		return 2, err
+	}
+	// 命令行没给就吃配置文件里的默认值：很多人固定只用一个分组。
+	if len(groups) == 0 {
+		groups = c.defaultGroups()
+	}
+	if lang == "" {
+		lang = c.defaultLang()
 	}
 
 	req := stt.TranscribeRequest{Language: lang, Groups: groups}
@@ -312,6 +503,10 @@ func dictSummary(args []string) (int, error) {
 	if err != nil {
 		return 2, err
 	}
+
+	if err := c.resolve(); err != nil {
+		return 2, err
+	}
 	if len(groups) > 0 {
 		return dictView(c, strings.Join(groups, ","))
 	}
@@ -365,6 +560,10 @@ func dictPatch(args []string, add bool) (int, error) {
 	if err != nil {
 		return 2, err
 	}
+
+	if err := c.resolve(); err != nil {
+		return 2, err
+	}
 	if len(positional) != 1 {
 		return 2, fmt.Errorf("用法: sttctl dict %s <group> [--vocab a,b] [--replace from=to]", verb)
 	}
@@ -412,6 +611,10 @@ func dictSearch(args []string) (int, error) {
 	if err != nil {
 		return 2, err
 	}
+
+	if err := c.resolve(); err != nil {
+		return 2, err
+	}
 	if len(positional) != 1 {
 		return 2, errors.New("用法: sttctl dict search <query> [--group g] [--limit n]")
 	}
@@ -443,6 +646,10 @@ func dictRebuild(args []string) (int, error) {
 	if _, err := parseArgs(fs, args); err != nil {
 		return 2, err
 	}
+
+	if err := c.resolve(); err != nil {
+		return 2, err
+	}
 	rep, err := c.newClient().RebuildDict(context.Background())
 	if err != nil {
 		return 1, err
@@ -467,6 +674,10 @@ func dictExport(args []string) (int, error) {
 	var out string
 	fs.StringVar(&out, "out", "", "写文件（默认打印到 stdout）")
 	if _, err := parseArgs(fs, args); err != nil {
+		return 2, err
+	}
+
+	if err := c.resolve(); err != nil {
 		return 2, err
 	}
 
@@ -498,6 +709,10 @@ func dictImport(args []string) (int, error) {
 	fs.StringVar(&file, "file", "", "快照 JSON 文件（- 表示 stdin）")
 	fs.StringVar(&mode, "mode", "merge", "merge（只覆盖给出的分组）或 replace（删除快照外的分组）")
 	if _, err := parseArgs(fs, args); err != nil {
+		return 2, err
+	}
+
+	if err := c.resolve(); err != nil {
 		return 2, err
 	}
 	if file == "" {
@@ -532,6 +747,10 @@ func dictStats(args []string) (int, error) {
 	if _, err := parseArgs(fs, args); err != nil {
 		return 2, err
 	}
+
+	if err := c.resolve(); err != nil {
+		return 2, err
+	}
 	v, err := c.newClient().GetDict(context.Background(), nil)
 	if err != nil {
 		return 1, err
@@ -555,6 +774,10 @@ func dictGet(args []string) (int, error) {
 	c.register(fs)
 	positional, err := parseArgs(fs, args)
 	if err != nil {
+		return 2, err
+	}
+
+	if err := c.resolve(); err != nil {
 		return 2, err
 	}
 	if len(positional) == 0 {
@@ -592,6 +815,10 @@ func dictPut(args []string) (int, error) {
 
 	positional, err := parseArgs(fs, args)
 	if err != nil {
+		return 2, err
+	}
+
+	if err := c.resolve(); err != nil {
 		return 2, err
 	}
 	if len(positional) != 1 {
@@ -636,6 +863,10 @@ func dictDel(args []string) (int, error) {
 	if err != nil {
 		return 2, err
 	}
+
+	if err := c.resolve(); err != nil {
+		return 2, err
+	}
 	if len(positional) != 1 {
 		return 2, errors.New("用法: sttctl dict del <group>")
 	}
@@ -664,6 +895,13 @@ func dictApply(args []string) (int, error) {
 	if err != nil {
 		return 2, err
 	}
+
+	if err := c.resolve(); err != nil {
+		return 2, err
+	}
+	if len(groups) == 0 {
+		groups = c.defaultGroups()
+	}
 	if text == "" && len(positional) > 0 {
 		text = strings.Join(positional, " ")
 	}
@@ -686,6 +924,74 @@ func dictApply(args []string) (int, error) {
 		return 0, printJSON(res)
 	}
 	fmt.Println(res.Text)
+	return 0, nil
+}
+
+// ---------------------------------------------------------------- config
+
+// normalizeConfigFlag 把 --config 统一成 -c。
+// flag 包同一个变量挂两个名字会在帮助里重复两行，所以只注册 -c，
+// 长名在这里改写：两种写法都能用，帮助只有一个。
+func normalizeConfigFlag(args []string) []string {
+	out := make([]string, 0, len(args))
+	for _, a := range args {
+		switch {
+		case a == "--config":
+			out = append(out, "-c")
+		case strings.HasPrefix(a, "--config="):
+			out = append(out, "-c="+strings.TrimPrefix(a, "--config="))
+		default:
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// cmdConfig 打印生效配置：排障第一件事是确认"到底连了谁、用了哪个文件"。
+func cmdConfig(args []string) (int, error) {
+	fs := flag.NewFlagSet("config", flag.ContinueOnError)
+	var c commonFlags
+	c.register(fs)
+	var pathOnly bool
+	fs.BoolVar(&pathOnly, "path", false, "只打印配置文件路径")
+	if _, err := parseArgs(fs, args); err != nil {
+		return 2, err
+	}
+	if err := c.resolve(); err != nil {
+		return 2, err
+	}
+
+	if pathOnly {
+		fmt.Println(orDash(c.cfgPath))
+		return 0, nil
+	}
+	type view struct {
+		Path    string   `json:"path"`
+		Found   bool     `json:"found"`
+		Server  string   `json:"server"`
+		Timeout string   `json:"timeout"`
+		JSON    bool     `json:"json"`
+		Groups  []string `json:"groups,omitempty"`
+		Lang    string   `json:"lang,omitempty"`
+	}
+	v := view{
+		Path: orDash(c.cfgPath), Found: c.cfgFound, Server: c.server,
+		Timeout: c.timeout.String(), JSON: c.jsonOut,
+		Groups: c.cfg.Groups, Lang: c.cfg.Lang,
+	}
+	if c.jsonOut {
+		return 0, printJSON(v)
+	}
+	state := "未找到，全部用默认值"
+	if v.Found {
+		state = "已加载"
+	}
+	fmt.Printf("config  %s（%s）\n", v.Path, state)
+	fmt.Printf("server  %s\n", v.Server)
+	fmt.Printf("timeout %s\n", v.Timeout)
+	fmt.Printf("json    %v\n", v.JSON)
+	fmt.Printf("groups  %s\n", orDash(strings.Join(v.Groups, ",")))
+	fmt.Printf("lang    %s\n", orDash(v.Lang))
 	return 0, nil
 }
 
