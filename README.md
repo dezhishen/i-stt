@@ -208,7 +208,7 @@ git tag v1.0.0 && git push origin v1.0.0   # 触发 Release 工作流
 | `STT_AUDIO_CTX` | `0`（自适应） | encoder 上下文帧数；0 = 按音频长度收窄，`1500` = 总按 30s 窗口 |
 | `STT_TEMPERATURE_INC` | `0` | 温度回退步长；`0` = 不重试（延迟可预测），`0.2` = whisper 默认 |
 | `STT_BEST_OF` | `1` | 温度 > 0 时的采样候选数（whisper 默认 5） |
-| `STT_RETRY_TEMPERATURE` | `0.3` | 重复循环时的重解温度；`0` = 不重解 |
+| `STT_RETRY_TEMPERATURE` | `0` | 重复循环的重解温度；默认关闭（多跑一遍解码只会翻倍延迟） |
 | `STT_NO_SPEECH_THOLD` | `0.6` | whisper 判"没人说话"的阈值（别为了短语音放宽） |
 | `STT_MIN_SPEECH_SECONDS` | `1.2` | 有效语音短于它时重复拼接到该时长；`0` = 关闭 |
 | `STT_MIN_VOICED_SECONDS` | `0.3` | 有效语音低于它直接返回空，避免模型编内容 |

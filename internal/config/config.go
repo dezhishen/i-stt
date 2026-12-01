@@ -48,8 +48,9 @@ type Config struct {
 	TemperatureInc float64
 	// BestOf 是 t>0 时的采样候选数（STT_BEST_OF），默认 1。
 	BestOf int
-	// RetryTemperature 是重复循环时的重解温度（STT_RETRY_TEMPERATURE），
-	// 默认 0.3；<=0 关闭重解。
+	// RetryTemperature 是重复循环时的重解温度（STT_RETRY_TEMPERATURE）。
+	// 默认 0 = 关闭：折叠在解码后做，多跑一遍解码只会白白翻倍延迟
+	//（实测 1.2s 音频 0.75s → 4.2s）。需要时再打开。
 	RetryTemperature float64
 	// NoSpeechThold 是 whisper 判"没人说话"的阈值（STT_NO_SPEECH_THOLD），默认 0.6。
 	NoSpeechThold float64
@@ -166,7 +167,7 @@ func Load() (*Config, error) {
 	if c.BestOf <= 0 {
 		return nil, fmt.Errorf("config: STT_BEST_OF 必须为正: %d", c.BestOf)
 	}
-	if c.RetryTemperature, err = envFloat("STT_RETRY_TEMPERATURE", 0.3); err != nil {
+	if c.RetryTemperature, err = envFloat("STT_RETRY_TEMPERATURE", 0); err != nil {
 		return nil, err
 	}
 	if c.RetryTemperature < 0 {

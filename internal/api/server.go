@@ -244,7 +244,8 @@ func (s *Server) handleTranscribe(w http.ResponseWriter, r *http.Request) {
 	}
 	inferTook := time.Since(inferStart)
 
-	// 4) 词典替换 + 去尾部标点（DESIGN.md §5.4）
+	// 4) 词典替换 + 去首尾标点（DESIGN.md §5.4）
+	// raw 保留模型原样（含标点），便于对照调试词典规则。
 	raw = strings.TrimSpace(raw)
 	text := s.dict.Apply(view.Groups, raw)
 

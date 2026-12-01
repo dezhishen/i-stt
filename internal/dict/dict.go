@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 )
 
 const (
@@ -303,7 +304,7 @@ func (e *Engine) ApplyDetailed(groups []string, text string) (string, []Pair) {
 		matched = append(matched, p)
 		out = strings.ReplaceAll(out, p.From, p.To)
 	}
-	return TrimTrailingPunct(out), matched
+	return TrimPunct(out), matched
 }
 
 // Get 返回单个分组的副本。
@@ -762,9 +763,20 @@ func normalizeGroup(g Group) (Group, error) {
 }
 
 // TrimTrailingPunct 去掉文本尾部的标点与空白（DESIGN.md §5.4）。
+//
+// 不维护标点清单：凡不是字母/数字/汉字的都算标点。之前用固定 cutset，
+// 漏了 U+FE51（﹑）这类兼容标点，折叠后会把分隔符留在句尾。
 func TrimTrailingPunct(s string) string {
-	const cut = " \t\r\n\u3000。，、！？；：,.!?;:…·~～\"'”’)）】」》〉"
-	return strings.TrimRight(s, cut)
+	return strings.TrimRightFunc(s, isPunctRune)
+}
+
+// TrimPunct 去掉文本首尾的标点与空白。
+func TrimPunct(s string) string {
+	return strings.TrimFunc(s, isPunctRune)
+}
+
+func isPunctRune(r rune) bool {
+	return !unicode.IsLetter(r) && !unicode.IsNumber(r)
 }
 
 func cloneGroup(g Group) Group {

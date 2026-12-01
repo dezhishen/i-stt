@@ -290,3 +290,26 @@ func TestInvalidGroupName(t *testing.T) {
 		t.Fatalf("应拒绝空 from: %v", err)
 	}
 }
+
+// 折叠后残留的分隔符（U+FE51 这类兼容标点）必须被剥掉。
+func TestTrimPunctUnicodeAware(t *testing.T) {
+	cases := map[string]string{
+		"你好啊\uFE51": "你好啊", // ﹑ U+FE51
+		"你好啊﹑﹑":     "你好啊",
+		"  ，你好啊。":   "你好啊",
+		"关闭主卧的空调":   "关闭主卧的空调",
+		"":          "",
+	}
+	for in, want := range cases {
+		if got := TrimPunct(in); got != want {
+			t.Fatalf("TrimPunct(%q) = %q，期望 %q", in, got, want)
+		}
+	}
+	if got := TrimTrailingPunct("你好啊\uFE51"); got != "你好啊" {
+		t.Fatalf("TrimTrailingPunct 漏了 U+FE51: %q", got)
+	}
+	// 数字与字母不能被当成标点剥掉
+	if got := TrimPunct("  你好 123abc "); got != "你好 123abc" {
+		t.Fatalf("不该剥内容: %q", got)
+	}
+}
