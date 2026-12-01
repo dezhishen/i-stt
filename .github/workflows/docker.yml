@@ -85,14 +85,18 @@ jobs:
           ids="$(python3 - "${ver}" <<'PY'
           import json, sys
           ver = sys.argv[1]
+          # gh api --paginate --slurp 得到的是「每页一个数组」的数组
+          raw = json.load(open("/tmp/pkgs.json"))
+          pages = raw if raw and isinstance(raw[0], list) else [raw]
           drop = []
-          for v in json.load(open("/tmp/pkgs.json")):
-              tags = ((v.get("metadata") or {}).get("container") or {}).get("tags") or []
-              if not tags:
-                  continue
-              # 每条 tag 都可丢弃时，整个 manifest 才能删
-              if all(t == "main" or t.startswith("sha-") or t.startswith(ver + "-") for t in tags):
-                  drop.append(str(v["id"]))
+          for page in pages:
+              for v in page:
+                  tags = ((v.get("metadata") or {}).get("container") or {}).get("tags") or []
+                  if not tags:
+                      continue
+                  # 每条 tag 都可丢弃时，整个 manifest 才能删
+                  if all(t == "main" or t.startswith("sha-") or t.startswith(ver + "-") for t in tags):
+                      drop.append(str(v["id"]))
           print(" ".join(drop))
           PY
           )"
