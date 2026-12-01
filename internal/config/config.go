@@ -61,6 +61,7 @@ type Config struct {
 	SilkDecoder string        // STT_SILK_DECODER
 	SilkRate    int           // STT_SILK_RATE
 	MaxDuration time.Duration // STT_MAX_DURATION
+	MaxUpload   int64         // STT_MAX_UPLOAD：内联上传音频的上限（字节）
 
 	// 日志
 	LogLevel     string        // STT_LOG
@@ -137,6 +138,14 @@ func Load() (*Config, error) {
 		return nil, err
 	}
 	c.MaxDuration = time.Duration(maxDur) * time.Second
+	maxUpload, err := envInt("STT_MAX_UPLOAD", 32<<20)
+	if err != nil {
+		return nil, err
+	}
+	if maxUpload <= 0 {
+		return nil, fmt.Errorf("config: STT_MAX_UPLOAD 必须为正数（字节）")
+	}
+	c.MaxUpload = int64(maxUpload)
 
 	if _, err := strconv.Atoi(c.Port); err != nil {
 		return nil, fmt.Errorf("config: STT_PORT 必须是数字: %q", c.Port)

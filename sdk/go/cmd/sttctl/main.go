@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -72,6 +73,7 @@ func usage(w *os.File) {
 命令：
   health                       探活，打印设备 / 模型 / 服务端版本
   transcribe <path>            转写容器内可见的绝对路径音频
+        --file ./a.silk          上传本地文件（- = stdin），不需要服务端能访问
         --group home,work        启用的词典分组（可重复，逗号分隔）
         --lang zh                语言码，默认由服务端决定（zh）
         --raw                    打印模型原始输出（未应用词典）
@@ -108,6 +110,8 @@ func usage(w *os.File) {
 示例：
   sttctl health
   sttctl transcribe /data/voice.silk --group home
+  sttctl transcribe --file ./voice.silk --group home
+  cat voice.wav | sttctl transcribe --file -
   sttctl dict put work --vocab 周报,需求评审
   sttctl version --check
   sttctl upgrade
@@ -192,23 +196,35 @@ func cmdTranscribe(args []string) (int, error) {
 	var groups stringList
 	var lang string
 	var raw bool
+	var file string
 	fs.Var(&groups, "group", "词典分组（逗号分隔，可重复）")
 	fs.StringVar(&lang, "lang", "", "语言码，默认 zh")
 	fs.BoolVar(&raw, "raw", false, "打印模型原始输出")
+	fs.StringVar(&file, "file", "", "上传本地音频文件（- 表示从 stdin 读），不需要服务端能访问该路径")
 
 	positional, err := parseArgs(fs, args)
 	if err != nil {
 		return 2, err
 	}
-	if len(positional) != 1 {
-		return 2, errors.New("用法: sttctl transcribe <path> [--group home] [--lang zh]")
+
+	req := stt.TranscribeRequest{Language: lang, Groups: groups}
+	switch {
+	case file != "" && len(positional) > 0:
+		return 2, errors.New("用法: sttctl transcribe --file <本地文件> 或 sttctl transcribe <服务端路径>，二者只能给一个")
+	case file != "":
+		data, name, err := readLocal(file)
+		if err != nil {
+			return 1, err
+		}
+		req.Audio = data
+		req.Filename = name
+	case len(positional) == 1:
+		req.Path = positional[0]
+	default:
+		return 2, errors.New("用法: sttctl transcribe <path> | --file <本地文件> [--group home] [--lang zh]")
 	}
 
-	res, err := c.newClient().Transcribe(context.Background(), stt.TranscribeRequest{
-		Path:     positional[0],
-		Language: lang,
-		Groups:   groups,
-	})
+	res, err := c.newClient().Transcribe(context.Background(), req)
 	if err != nil {
 		return 1, err
 	}
@@ -221,6 +237,22 @@ func cmdTranscribe(args []string) (int, error) {
 		fmt.Println(res.Text)
 	}
 	return 0, nil
+}
+
+// readLocal 读本地音频；file 为 - 时从 stdin 读（便于管道）。
+func readLocal(file string) (data []byte, name string, err error) {
+	if file == "-" {
+		data, err = io.ReadAll(os.Stdin)
+		if err != nil {
+			return nil, "", fmt.Errorf("读取 stdin 失败: %w", err)
+		}
+		return data, "stdin.bin", nil
+	}
+	data, err = os.ReadFile(file)
+	if err != nil {
+		return nil, "", fmt.Errorf("读取 %s 失败: %w", file, err)
+	}
+	return data, filepath.Base(file), nil
 }
 
 // ---------------------------------------------------------------- dict

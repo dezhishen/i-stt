@@ -141,6 +141,10 @@ sttctl health
 sttctl transcribe /data/test.wav --group home
 # 关闭主卧的空调
 
+# 完全远程：不需要把音频放到服务端卷里，本地文件直接上传
+sttctl transcribe --file ./test.wav --group home
+cat test.wav | sttctl transcribe --file -          # 也能走 stdin
+
 sttctl transcribe /data/test.wav --json     # 完整字段：text/raw/device/groups/dur
 
 sttctl dict put home --vocab 主卧,除湿 --replace 主握=主卧
@@ -211,6 +215,7 @@ git tag v1.0.0 && git push origin v1.0.0   # 触发 Release 工作流
 | `STT_SILK_DECODER` | `silk_v3_decoder` | silk 解码器；缺失时 silk 请求显式 500 |
 | `STT_SILK_RATE` | `24000` | silk 解码器输出的原始采样率 |
 | `STT_MAX_DURATION` | `300` | 单次音频秒数上限，超出 400 |
+| `STT_MAX_UPLOAD` | `33554432`（32 MiB） | 内联上传音频上限，超出 413 |
 | `STT_LOG` | `info` | `debug` / `info` / `warn` / `error` |
 | `STT_LOG_FILE` | `$STT_DATA_DIR/logs/stt.log` | 日志文件；`off`/`none`/`-` = 只写 stdout |
 | `STT_LOG_MAX_SIZE` | `10485760`（10 MiB） | 单文件上限，超过即滚动 |

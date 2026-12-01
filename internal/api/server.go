@@ -9,6 +9,8 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -19,8 +21,11 @@ import (
 )
 
 const (
-	maxBodyBytes = 1 << 20 // 1MB
-	defaultLang  = "zh"
+	maxBodyBytes = 1 << 20 // 1MB：词典等 JSON 接口的上限
+	// defaultMaxUpload 是内联上传音频的默认上限（STT_MAX_UPLOAD 可覆盖）。
+	// 300s 的 silk/opus 语音消息通常不到 1MB，32MB 已经宽很多。
+	defaultMaxUpload = 32 << 20
+	defaultLang      = "zh"
 )
 
 // Decoder 把任意音频解码为 16k 单声道 float32。
@@ -38,7 +43,9 @@ type Options struct {
 	Version    string
 	// DefaultGroups 是请求没带 groups 时使用的分组（STT_DEFAULT_GROUPS）。
 	DefaultGroups []string
-	Log           *slog.Logger
+	// MaxUpload 是内联上传音频（audio 字段）的上限，0 用 defaultMaxUpload。
+	MaxUpload int64
+	Log       *slog.Logger
 }
 
 // Server 是 HTTP 服务。
@@ -49,6 +56,7 @@ type Server struct {
 	basePrompt string
 	version    string
 	defaults   []string
+	maxUpload  int64
 	log        *slog.Logger
 	mux        *http.ServeMux
 }
@@ -66,8 +74,12 @@ func New(opts Options) *Server {
 		basePrompt: opts.BasePrompt,
 		version:    opts.Version,
 		defaults:   opts.DefaultGroups,
+		maxUpload:  opts.MaxUpload,
 		log:        log.With("component", "http"),
 		mux:        http.NewServeMux(),
+	}
+	if s.maxUpload <= 0 {
+		s.maxUpload = defaultMaxUpload
 	}
 	s.mux.HandleFunc("GET /health", s.handleHealth)
 	s.mux.HandleFunc("POST /transcribe", s.handleTranscribe)
@@ -109,9 +121,27 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 // ------------------------------------------------------------ /transcribe
 
 type transcribeRequest struct {
-	Path     string   `json:"path"`
+	// Path 是服务端可见的绝对路径；与 Audio 二选一。
+	Path string `json:"path"`
+	// Audio 是音频字节（JSON 里走 base64）。用于完全远程调用，
+	// 客户端不需要能访问服务端文件系统。与 Path 二选一。
+	Audio []byte `json:"audio"`
+	// Filename 只用于内联上传：给临时文件留个扩展名，方便 ffmpeg 探测。
+	Filename string   `json:"filename"`
 	Language string   `json:"language"`
 	Groups   []string `json:"groups"`
+}
+
+// Input 是日志里描述输入的短标签：路径原样，内联上传只说大小与文件名。
+func (r transcribeRequest) Input() string {
+	if len(r.Audio) == 0 {
+		return r.Path
+	}
+	name := r.Filename
+	if name == "" {
+		name = "audio"
+	}
+	return fmt.Sprintf("inline:%s(%s)", name, humanBytes(int64(len(r.Audio))))
 }
 
 type transcribeResponse struct {
@@ -126,17 +156,50 @@ func (s *Server) handleTranscribe(w http.ResponseWriter, r *http.Request) {
 	started := time.Now()
 
 	var req transcribeRequest
-	if err := decodeJSON(w, r, &req, false); err != nil {
+	// 内联上传时 body 会大很多：base64 膨胀 4/3，再留 4KB 给其他字段。
+	limit := s.maxUpload*4/3 + 4096
+	if err := decodeJSONLimit(w, r, &req, false, limit); err != nil {
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			writeError(w, http.StatusRequestEntityTooLarge,
+				fmt.Sprintf("PayloadTooLarge: 音频超过 STT_MAX_UPLOAD（%s），或 path 与 audio 同时给出", humanBytes(s.maxUpload)))
+			return
+		}
 		writeError(w, http.StatusBadRequest, "BadRequest: "+err.Error())
 		return
 	}
-	if strings.TrimSpace(req.Path) == "" {
-		writeError(w, http.StatusBadRequest, "input not found: path 不能为空")
+
+	hasPath := strings.TrimSpace(req.Path) != ""
+	hasAudio := len(req.Audio) > 0
+	switch {
+	case hasPath && hasAudio:
+		writeError(w, http.StatusBadRequest, "BadRequest: path 与 audio 只能二选一")
+		return
+	case !hasPath && !hasAudio:
+		writeError(w, http.StatusBadRequest, "input not found: 需要 path（服务端可见的绝对路径）或 audio（base64 音频字节）")
+		return
+	case hasAudio && int64(len(req.Audio)) > s.maxUpload:
+		writeError(w, http.StatusRequestEntityTooLarge,
+			fmt.Sprintf("PayloadTooLarge: 音频 %s 超过 STT_MAX_UPLOAD（%s）",
+				humanBytes(int64(len(req.Audio))), humanBytes(s.maxUpload)))
 		return
 	}
 
+	// 内联上传：落到临时文件，交给解码器走同一条管线，用完即删。
+	inputPath := req.Path
+	if hasAudio {
+		path, cleanup, err := writeUploadedAudio(req.Audio, req.Filename)
+		if err != nil {
+			s.log.Error("写入上传音频失败", "err", err)
+			writeError(w, http.StatusInternalServerError, "Transcribe: 无法暂存上传音频")
+			return
+		}
+		defer cleanup()
+		inputPath = path
+	}
+
 	// 1) 音频解码（silk → ffmpeg → 16k f32）
-	decoded, err := s.decoder.Decode(r.Context(), req.Path)
+	decoded, err := s.decoder.Decode(r.Context(), inputPath)
 	if err != nil {
 		s.writeAudioError(w, err)
 		return
@@ -162,7 +225,7 @@ func (s *Server) handleTranscribe(w http.ResponseWriter, r *http.Request) {
 	info := s.asr.Info()
 	raw, err := s.asr.Transcribe(r.Context(), decoded.Samples, asr.Options{Language: lang, Prompt: prompt})
 	if err != nil {
-		s.log.Error("推理失败", "err", err, "path", req.Path, "took", time.Since(started))
+		s.log.Error("推理失败", "err", err, "input", req.Input(), "took", time.Since(started))
 		writeError(w, http.StatusInternalServerError, "Transcribe: "+err.Error())
 		return
 	}
@@ -438,7 +501,14 @@ func parseGroups(values []string) []string {
 
 // decodeJSON 解析请求体。strict=true 时拒绝未知字段（用于词典这种契约很紧的接口）。
 func decodeJSON(w http.ResponseWriter, r *http.Request, dst any, strict bool) error {
-	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+	return decodeJSONLimit(w, r, dst, strict, maxBodyBytes)
+}
+
+// decodeJSONLimit 同 decodeJSON，但可以放宽请求体上限（转写接口要收音频）。
+func decodeJSONLimit(w http.ResponseWriter, r *http.Request, dst any, strict bool, limit int64) error {
+	if limit > 0 {
+		r.Body = http.MaxBytesReader(w, r.Body, limit)
+	}
 	dec := json.NewDecoder(r.Body)
 	if strict {
 		dec.DisallowUnknownFields()
@@ -450,6 +520,46 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any, strict bool) er
 		return err
 	}
 	return nil
+}
+
+// writeUploadedAudio 把内联上传的音频落到临时文件，返回路径与清理函数。
+//
+// 保留扩展名只是为了 ffmpeg 探测方便；silk 靠文件头识别，与扩展名无关。
+func writeUploadedAudio(data []byte, name string) (string, func(), error) {
+	ext := strings.ToLower(filepath.Ext(filepath.Base(name)))
+	if len(ext) < 2 || len(ext) > 12 || strings.ContainsAny(ext, `/\`) {
+		ext = ".bin"
+	}
+	f, err := os.CreateTemp("", "stt-upload-*"+ext)
+	if err != nil {
+		return "", nil, err
+	}
+	path := f.Name()
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		_ = os.Remove(path)
+		return "", nil, err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(path)
+		return "", nil, err
+	}
+	return path, func() { _ = os.Remove(path) }, nil
+}
+
+// humanBytes 只用于错误信息，避免为了格式化再引一个包。
+func humanBytes(n int64) string {
+	if n < 1024 {
+		return fmt.Sprintf("%d B", n)
+	}
+	units := []string{"KiB", "MiB", "GiB"}
+	v := float64(n)
+	i := -1
+	for v >= 1024 && i < len(units)-1 {
+		v /= 1024
+		i++
+	}
+	return fmt.Sprintf("%.1f %s", v, units[i])
 }
 
 func writeJSON(w http.ResponseWriter, code int, body any) {

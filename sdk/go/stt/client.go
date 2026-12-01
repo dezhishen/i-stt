@@ -15,6 +15,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -56,8 +58,14 @@ func (e *Error) Unwrap() error { return e.kind }
 
 // TranscribeRequest 是 POST /transcribe 的请求体。
 type TranscribeRequest struct {
-	// Path 必须是服务端可见的绝对路径。
-	Path string `json:"path"`
+	// Path 必须是服务端可见的绝对路径。与 Audio 二选一。
+	Path string `json:"path,omitempty"`
+	// Audio 是音频字节，会被 JSON 编码成 base64 一起发过去。
+	// 用它是为了"完全远程"：客户端不需要能把文件放到服务端磁盘上。
+	// 与 Path 二选一。
+	Audio []byte `json:"audio,omitempty"`
+	// Filename 只在内联上传时有意义，给服务端一个扩展名提示。
+	Filename string `json:"filename,omitempty"`
 	// Language 是 ISO-639-1 语言码，空表示服务端默认（zh）。
 	Language string `json:"language,omitempty"`
 	// Groups 是启用的词典分组；空/缺省表示不启用任何词典。
@@ -202,12 +210,29 @@ func New(baseURL string, opts ...Option) *Client {
 }
 
 // Transcribe 提交一段音频的路径进行转写。
+//
+// Path 必须是服务端看得见的绝对路径；要跨机器调用请用 TranscribeFile，
+// 或自己把字节填进 TranscribeRequest.Audio。
 func (c *Client) Transcribe(ctx context.Context, req TranscribeRequest) (*TranscribeResponse, error) {
 	var out TranscribeResponse
 	if err := c.do(ctx, http.MethodPost, "/transcribe", req, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
+}
+
+// TranscribeFile 读本地文件并把字节内联上传，不需要服务端能访问这个路径。
+//
+// req 中的 Path/Audio/Filename 会被本地文件覆盖，其余字段（Language/Groups）照用。
+func (c *Client) TranscribeFile(ctx context.Context, path string, req TranscribeRequest) (*TranscribeResponse, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("stt: 读取 %s 失败: %w", path, err)
+	}
+	req.Path = ""
+	req.Audio = data
+	req.Filename = filepath.Base(path)
+	return c.Transcribe(ctx, req)
 }
 
 // Health 探活。注意服务端只有在模型加载完成后才会返回 ok=true。

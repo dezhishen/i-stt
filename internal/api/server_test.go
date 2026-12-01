@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -43,11 +44,17 @@ func (f *fakeASR) Info() asr.Info {
 func (f *fakeASR) Close() error { return nil }
 
 type fakeDecoder struct {
-	audio *audio.Audio
-	err   error
+	audio   *audio.Audio
+	err     error
+	gotPath string
+	gotSize int64
 }
 
-func (f *fakeDecoder) Decode(_ context.Context, _ string) (*audio.Audio, error) {
+func (f *fakeDecoder) Decode(_ context.Context, path string) (*audio.Audio, error) {
+	f.gotPath = path
+	if st, err := os.Stat(path); err == nil {
+		f.gotSize = st.Size()
+	}
 	if f.err != nil {
 		return nil, f.err
 	}
@@ -152,6 +159,60 @@ func TestTranscribeEmptyPath(t *testing.T) {
 	w := h.do(t, http.MethodPost, "/transcribe", `{}`)
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d", w.Code)
+	}
+}
+
+// 内联上传：客户端把字节发过来，服务端落临时文件再走同一条解码管线。
+func TestTranscribeAcceptsInlineAudio(t *testing.T) {
+	h := newHarness(t)
+	payload := []byte("#!AMR-WB\n 假音频") // 内容不重要，解码器是假的
+	body := fmt.Sprintf(`{"audio":%q,"filename":"voice.silk","groups":["home"]}`,
+		base64.StdEncoding.EncodeToString(payload))
+
+	w := h.do(t, http.MethodPost, "/transcribe", body)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", w.Code, w.Body.String())
+	}
+	got := decodeBody[transcribeResponse](t, w)
+	if got.Text != "关闭主卧的空调" {
+		t.Fatalf("text = %q（词典应该生效）", got.Text)
+	}
+
+	if h.audio.gotPath == "/data/a.silk" || h.audio.gotPath == "" {
+		t.Fatalf("应该解码临时文件，实际 %q", h.audio.gotPath)
+	}
+	if !strings.HasSuffix(h.audio.gotPath, ".silk") {
+		t.Fatalf("临时文件应保留扩展名，实际 %q", h.audio.gotPath)
+	}
+	if h.audio.gotSize != int64(len(payload)) {
+		t.Fatalf("临时文件大小 = %d，期望 %d", h.audio.gotSize, len(payload))
+	}
+	if _, err := os.Stat(h.audio.gotPath); !os.IsNotExist(err) {
+		t.Fatalf("临时文件应在响后删除: %s", h.audio.gotPath)
+	}
+}
+
+func TestTranscribeRejectsPathAndAudioTogether(t *testing.T) {
+	h := newHarness(t)
+	w := h.do(t, http.MethodPost, "/transcribe", `{"path":"/data/a.silk","audio":"AAAA"}`)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d", w.Code)
+	}
+	if body := decodeBody[map[string]string](t, w); !strings.Contains(body["error"], "二选一") {
+		t.Fatalf("error = %q", body["error"])
+	}
+}
+
+func TestTranscribeRejectsOversizeAudio(t *testing.T) {
+	h := newHarness(t)
+	h.srv.maxUpload = 8
+	body := fmt.Sprintf(`{"audio":%q}`, base64.StdEncoding.EncodeToString([]byte("0123456789abcdef")))
+	w := h.do(t, http.MethodPost, "/transcribe", body)
+	if w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("status = %d, body = %s", w.Code, w.Body.String())
+	}
+	if h.audio.gotPath != "" {
+		t.Fatalf("超限时不应该进入解码，实际 %q", h.audio.gotPath)
 	}
 }
 

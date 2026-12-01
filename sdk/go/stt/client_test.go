@@ -2,10 +2,14 @@ package stt
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -182,5 +186,69 @@ func TestApplyDict(t *testing.T) {
 	}
 	if !strings.Contains(gotBody, `"text":"关闭主握的空调。"`) || !strings.Contains(gotBody, `"groups":["home"]`) {
 		t.Fatalf("请求体不对: %s", gotBody)
+	}
+}
+
+// 内联上传：Audio 必须按 base64 发出去，且能被服务端原样解回来。
+func TestTranscribeInlineAudioRoundTrip(t *testing.T) {
+	payload := []byte{0x02, 0x23, 0x21, 0x53, 0x49, 0x4C, 0x4B, 0x00}
+	var got map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+			t.Errorf("请求体不是 JSON: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"text":"ok","raw":"ok","device":"GPU","groups":[],"dur":0.5}`))
+	}))
+	defer srv.Close()
+
+	_, err := New(srv.URL).Transcribe(context.Background(), TranscribeRequest{
+		Audio: payload, Filename: "a.silk",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got["path"] != nil {
+		t.Fatalf("上传模式下不应该再发 path: %v", got["path"])
+	}
+	if got["filename"] != "a.silk" {
+		t.Fatalf("filename = %v", got["filename"])
+	}
+	raw, _ := got["audio"].(string)
+	decoded, err := base64.StdEncoding.DecodeString(raw)
+	if err != nil {
+		t.Fatalf("audio 不是 base64: %v (%q)", err, raw)
+	}
+	if string(decoded) != string(payload) {
+		t.Fatalf("音频字节被改动: %v", decoded)
+	}
+}
+
+func TestTranscribeFileReadsLocalBytes(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "voice.silk")
+	if err := os.WriteFile(path, []byte("hello-silk"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&got)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"text":"ok","raw":"ok","device":"GPU","groups":[],"dur":0.5}`))
+	}))
+	defer srv.Close()
+
+	if _, err := New(srv.URL).TranscribeFile(context.Background(), path,
+		TranscribeRequest{Groups: []string{"home"}}); err != nil {
+		t.Fatal(err)
+	}
+	if got["filename"] != "voice.silk" {
+		t.Fatalf("filename = %v", got["filename"])
+	}
+	if raw, _ := got["audio"].(string); raw == "" {
+		t.Fatal("audio 应该被填上")
+	}
+	if groups, _ := got["groups"].([]any); len(groups) != 1 {
+		t.Fatalf("groups 应该透传: %v", got["groups"])
 	}
 }

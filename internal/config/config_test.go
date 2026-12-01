@@ -11,6 +11,7 @@ func TestDefaults(t *testing.T) {
 	for _, k := range []string{"STT_DATA_DIR", "STT_MODEL", "STT_MODEL_DIR", "STT_DEVICE",
 		"STT_PORT", "STT_BIND", "STT_DICT", "STT_PROMPT", "STT_LOCK", "STT_THREADS",
 		"STT_MODEL_URL", "STT_MODEL_BASE_URL", "STT_MODEL_AUTO_DOWNLOAD", "STT_MODEL_SHA256",
+		"STT_MAX_UPLOAD",
 		"STT_LOG", "STT_LOG_FILE", "STT_LOG_MAX_SIZE", "STT_LOG_MAX_BACKUPS", "STT_LOG_MAX_AGE"} {
 		t.Setenv(k, "")
 	}
@@ -51,6 +52,9 @@ func TestDefaults(t *testing.T) {
 	}
 	if !c.ModelAutoDownload {
 		t.Fatal("默认应该开启模型自动下载")
+	}
+	if c.MaxUpload != 32<<20 {
+		t.Fatalf("MaxUpload = %d，期望 32MiB", c.MaxUpload)
 	}
 	if want := defaultModelBaseURL + "/ggml-small.bin"; c.ModelDownloadURL(c.Model) != want {
 		t.Fatalf("ModelDownloadURL = %q, want %q", c.ModelDownloadURL(c.Model), want)
@@ -239,5 +243,12 @@ func TestDefaultGroupsFromEnv(t *testing.T) {
 	}
 	if len(c.DefaultGroups) != 0 {
 		t.Fatalf("未配置时 DefaultGroups 应为空，得到 %v", c.DefaultGroups)
+	}
+}
+
+func TestLoadRejectsBadUploadLimit(t *testing.T) {
+	t.Setenv("STT_MAX_UPLOAD", "0")
+	if _, err := Load(); err == nil {
+		t.Fatal("STT_MAX_UPLOAD=0 应该报错")
 	}
 }

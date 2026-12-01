@@ -39,12 +39,15 @@ CLI 与服务的 release 是同一个 tag；`sttctl version` 里两个版本号�
 ```bash
 sttctl health                                    # ok / device / model / 版本
 sttctl transcribe /data/voice.silk --group home  # 打印最终文本
+sttctl transcribe --file ./voice.silk --group home  # 上传本地文件（不依赖服务端路径）
+cat voice.wav | sttctl transcribe --file -       # 从 stdin 读
 sttctl transcribe /data/voice.wav --raw          # 打印模型原始输出，便于调词典
 sttctl transcribe /data/voice.wav --json         # 完整字段（device/dur/raw/...）
 ```
 
 关键约束：
-- `path` 必须是**服务端可见的绝对路径**，相对路径会被 400 拒绝（CLI 退出码 1）
+- 两种输入二选一：`path`（**服务端可见的绝对路径**，相对路径 400）或 `--file`（本地文件上传，含 stdin）
+- 上传不经过共享卷，默认上限 `STT_MAX_UPLOAD`（32 MiB），超出 413
 - `--group` 为空 = 不启用任何词典；可写 `--group home,work` 或重复传
 - 没有鉴权，只在内网/单用户场景使用
 

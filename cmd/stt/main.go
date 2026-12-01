@@ -143,6 +143,7 @@ func run() (err error) {
 		BasePrompt:    cfg.Prompt,
 		Version:       version,
 		DefaultGroups: cfg.DefaultGroups,
+		MaxUpload:     cfg.MaxUpload,
 		Log:           log,
 	}).Handler()
 

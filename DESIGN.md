@@ -102,21 +102,27 @@ Vulkan 不需要 kernel 编译缓存，因此不设 `/cache` 卷。
 
 ### 4.3 `POST /transcribe`
 
-请求：
+两种给音频的方式，**二选一**：
 
 ```json
-{
-  "path": "/data/audio/xxx.silk",
-  "language": "zh",
-  "groups": ["home"]
-}
+{"path": "/data/audio/xxx.silk", "language": "zh", "groups": ["home"]}
+```
+
+```json
+{"audio": "<base64 音频字节>", "filename": "xxx.silk", "groups": ["home"]}
 ```
 
 | 字段 | 类型 | 必需 | 说明 |
 |---|---|---|---|
-| `path` | string | 是 | **容器内可见的绝对路径**。相对路径必须被拒绝（400） |
+| `path` | string | 二选一 | **容器内可见的绝对路径**。相对路径必须被拒绝（400） |
+| `audio` | string(base64) | 二选一 | 音频原始字节；服务端落临时文件后走同一条解码管线，用完即删 |
+| `filename` | string | 否 | 只在内联上传时给个扩展名提示（ffmpeg 探测用）；silk 靠文件头识别，不依赖它 |
 | `language` | string | 否 | ISO-639-1，默认 `zh`；`auto` 或空交给模型检测 |
 | `groups` | string[] | 否 | 启用的词典分组；**空/缺省 = 用 `STT_DEFAULT_GROUPS`**，它也为空则不启用任何词典 |
+
+为什么保留两条路：`path` 适合同机/共享卷（音频不过网，也不占内存），`audio` 适合**完全远程调用**
+——客户端不需要能把文件放到服务端磁盘上，一个 `POST` 就能拿到文本。
+内联上限是 `STT_MAX_UPLOAD`（默认 32 MiB），超过返回 413。
 
 响应：
 
@@ -142,7 +148,9 @@ Vulkan 不需要 kernel 编译缓存，因此不设 `/cache` 卷。
 
 | 场景 | 状态码 | body |
 |---|---|---|
+| `path` 与 `audio` 都给了 / 都没给 | 400 | `{"error": "BadRequest: ..."}` 或 `{"error": "input not found: ..."}` |
 | 路径不存在 / 非绝对路径 / 超过 `STT_MAX_DURATION` | 400 | `{"error": "input not found: ..."}` 或 `audio too long: ...` |
+| 内联音频超过 `STT_MAX_UPLOAD` | 413 | `{"error": "PayloadTooLarge: ..."}` |
 | 音频解码失败 | 500 | `{"error": "Decode: ..."}` |
 | 模型推理失败 | 500 | `{"error": "Transcribe: ..."}` |
 
@@ -366,6 +374,7 @@ Vulkan 不需要 kernel 编译缓存，因此不设 `/cache` 卷。
 | `STT_SILK_DECODER` | `silk_v3_decoder` | silk 解码器；缺失时 silk 请求显式 500 |
 | `STT_SILK_RATE` | `24000` | silk 解码器输出的原始采样率 |
 | `STT_MAX_DURATION` | `300` | 单次音频秒数上限，超出返回 400 |
+| `STT_MAX_UPLOAD` | `33554432`（32 MiB） | 内联上传音频大小上限，超出返回 413 |
 | `STT_LOG` | `info` | `debug` / `info` / `warn` / `error` |
 | `STT_LOG_FILE` | `$STT_DATA_DIR/logs/stt.log` | 日志文件；`off`/`none`/`-` = 只写 stdout |
 | `STT_LOG_MAX_SIZE` | `10485760`（10 MiB） | 单个日志文件上限，超过即滚动 |
@@ -585,7 +594,8 @@ CLI 从 SDK 构建（`sdk/go/cmd/sttctl`），不引入第二套协议；skill �
 | 命令 | 作用 |
 |---|---|
 | `sttctl health` | 打印 `ok/device/version/model` |
-| `sttctl transcribe <path> [--group a,b] [--lang zh] [--raw]` | 转写；默认只输出文本 |
+| `sttctl transcribe <path> [--group a,b] [--lang zh] [--raw]` | 转写服务端可见的路径；默认只输出文本 |
+| `sttctl transcribe --file ./a.silk` | 上传本地文件（`-` = stdin），不需要服务端能访问该路径 |
 | `sttctl dict` / `dict get <g>` / `dict put <g> --vocab … --replace from=to` / `dict del <g>` | 词典维护 |
 | `sttctl dict apply --text "…" [--group g]` | 只对已有文本套替换（两段式，不跑模型） |
 | `sttctl version [--offline] [--check]` | CLI 版本 + **服务端版本** |
